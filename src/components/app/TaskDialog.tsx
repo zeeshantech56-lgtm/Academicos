@@ -42,21 +42,21 @@ export function TaskDialog({ kinds, trigger }: { kinds: { value: string; label: 
       <DialogTrigger asChild>{trigger}</DialogTrigger>
       <DialogContent>
         <DialogHeader><DialogTitle>Add item</DialogTitle></DialogHeader>
-        <form onSubmit={save} className="space-y-4">
+        <form onSubmit={save} className="space-y-4 min-w-0">
           <div className="space-y-1.5"><Label>Title</Label><Input required value={f.title} onChange={(e) => setF({ ...f, title: e.target.value })} /></div>
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             {kinds.length > 1 && (
-              <div className="space-y-1.5"><Label>Type</Label>
+              <div className="min-w-0 space-y-1.5"><Label>Type</Label>
                 <Select value={f.kind} onValueChange={(v) => setF({ ...f, kind: v })}><SelectTrigger><SelectValue /></SelectTrigger>
                   <SelectContent>{kinds.map((k) => <SelectItem key={k.value} value={k.value}>{k.label}</SelectItem>)}</SelectContent></Select>
               </div>
             )}
-            <div className="space-y-1.5"><Label>Subject</Label>
+            <div className="min-w-0 space-y-1.5"><Label>Subject</Label>
               <Select value={f.subject_id} onValueChange={(v) => setF({ ...f, subject_id: v })}><SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent><SelectItem value="none">No subject</SelectItem>{subjects.map((s) => <SelectItem key={s.id} value={s.id}>{s.name}</SelectItem>)}</SelectContent></Select>
             </div>
-            <div className="space-y-1.5"><Label>Due</Label><Input type="datetime-local" value={f.due_at} onChange={(e) => setF({ ...f, due_at: e.target.value })} /></div>
-            <div className="space-y-1.5"><Label>Priority</Label>
+            <div className="min-w-0 space-y-1.5"><Label>Due</Label><Input type="datetime-local" value={f.due_at} onChange={(e) => setF({ ...f, due_at: e.target.value })} /></div>
+            <div className="min-w-0 space-y-1.5"><Label>Priority</Label>
               <Select value={f.priority} onValueChange={(v) => setF({ ...f, priority: v })}><SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent><SelectItem value="high">High</SelectItem><SelectItem value="medium">Medium</SelectItem><SelectItem value="low">Low</SelectItem></SelectContent></Select>
             </div>

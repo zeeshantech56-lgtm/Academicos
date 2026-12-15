@@ -315,11 +315,11 @@ function Integrations() {
   }
 
   return (
-    <div className="space-y-8">
+    <div className="min-w-0 space-y-8">
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-3xl font-extrabold">Integrations & Automations</h1>
-          <p className="mt-1 text-sm text-muted-foreground">
+        <div className="min-w-0">
+          <h1 className="break-words text-2xl font-extrabold sm:text-3xl">Integrations &amp; Automations</h1>
+          <p className="mt-1 break-words text-sm text-muted-foreground">
             Direct sync connecting your Slack channels (as Subjects) and Google Calendar events (as Schedule &amp; Tasks).
           </p>
         </div>
@@ -328,10 +328,10 @@ function Integrations() {
           variant="cta"
           onClick={handleSyncAll}
           disabled={syncingAll}
-          className="flex items-center gap-2 shadow-md"
+          className="flex max-w-full items-center gap-2 shadow-md"
         >
-          {syncingAll ? <RefreshCw className="h-4 w-4 animate-spin" /> : <Zap className="h-4 w-4" />}
-          {syncingAll ? "Syncing Everything..." : "Sync All Slack & Calendar Data"}
+          {syncingAll ? <RefreshCw className="h-4 w-4 shrink-0 animate-spin" /> : <Zap className="h-4 w-4 shrink-0" />}
+          <span className="truncate">{syncingAll ? "Syncing Everything..." : "Sync All Slack & Calendar Data"}</span>
         </Button>
       </div>
 
@@ -371,7 +371,7 @@ function Integrations() {
       )}
 
       {/* Info Card */}
-      <div className="rounded-xl border bg-surface p-6 shadow-sm">
+      <div className="min-w-0 rounded-xl border bg-surface p-4 shadow-sm sm:p-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h2 className="text-lg font-bold">Cross-Platform Sync Rules</h2>
           <div className="flex flex-wrap gap-2">
@@ -384,21 +384,21 @@ function Integrations() {
           </div>
         </div>
         <ul className="mt-3 space-y-2 text-sm text-muted-foreground">
-          <li className="flex items-start gap-2">
+          <li className="flex min-w-0 items-start gap-2">
             <Check className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
-            <span>
+            <span className="min-w-0 break-words">
               <strong>Slack Channels → Subjects:</strong> Channels like{" "}
-              <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">consumer-behavior</code> and{" "}
-              <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">business-finance</code> are imported as Subjects and linked by channel name.
+              <code className="break-all rounded bg-muted px-1.5 py-0.5 font-mono text-xs">consumer-behavior</code> and{" "}
+              <code className="break-all rounded bg-muted px-1.5 py-0.5 font-mono text-xs">business-finance</code> are imported as Subjects and linked by channel name.
             </span>
           </li>
-          <li className="flex items-start gap-2">
+          <li className="flex min-w-0 items-start gap-2">
             <Check className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
-            <span>
+            <span className="min-w-0 break-words">
               <strong>All Google Calendars → Schedule &amp; Readings:</strong> Pulls events from your primary and shared calendars (e.g.{" "}
-              <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">Consumer Behavior</code>,{" "}
-              <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">Design Thinking</code>,{" "}
-              <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">Book Reading</code>), links them to matching Slack Subjects, and creates Reading tasks automatically.
+              <code className="break-words rounded bg-muted px-1.5 py-0.5 font-mono text-xs">Consumer Behavior</code>,{" "}
+              <code className="break-words rounded bg-muted px-1.5 py-0.5 font-mono text-xs">Design Thinking</code>,{" "}
+              <code className="break-words rounded bg-muted px-1.5 py-0.5 font-mono text-xs">Book Reading</code>), links them to matching Slack Subjects, and creates Reading tasks automatically.
             </span>
           </li>
         </ul>
@@ -406,25 +406,25 @@ function Integrations() {
 
       <div className="grid gap-6 md:grid-cols-2">
         {/* Google Calendar */}
-        <div className="flex flex-col justify-between rounded-lg border bg-background p-6 shadow-sm">
-          <div>
-            <div className="flex items-center justify-between">
-              <span className="flex h-11 w-11 items-center justify-center rounded-md bg-blue-50 text-blue-600">
+        <div className="flex min-w-0 flex-col justify-between rounded-lg border bg-background p-5 shadow-sm sm:p-6">
+          <div className="min-w-0">
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-md bg-blue-50 text-blue-600">
                 <CalendarDays className="h-6 w-6" />
               </span>
               {config.googleConnected && (
-                <span className="flex items-center gap-1 text-xs font-semibold text-emerald-600">
+                <span className="flex shrink-0 items-center gap-1 text-xs font-semibold text-emerald-600">
                   <Check className="h-3.5 w-3.5" /> Connected
                 </span>
               )}
             </div>
             <h3 className="mt-4 text-lg font-bold">Google Calendar</h3>
-            <p className="mt-2 text-sm text-muted-foreground">
+            <p className="mt-2 break-words text-sm text-muted-foreground">
               Queries all your active Google Calendars (primary &amp; shared) and attaches classes to your Academic OS timetable.
             </p>
             {config.googleConnected && (
               <div className="mt-3 space-y-1 text-xs text-muted-foreground">
-                <p className="font-medium">
+                <p className="break-all font-medium">
                   Account: <span className="text-foreground">{config.googleEmail || "Active"}</span>
                 </p>
                 {config.googleLastSyncAt && (
@@ -438,7 +438,7 @@ function Integrations() {
           <div className="mt-6 space-y-2">
             {config.googleConnected ? (
               <>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
                   <Button
                     variant="cta"
                     size="sm"
@@ -453,7 +453,7 @@ function Integrations() {
                     Switch Account
                   </Button>
                 </div>
-                <div className="flex justify-between pt-1">
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                   <Button variant="ghost" size="sm" className="h-7 px-2 text-[11px] text-muted-foreground" onClick={handleClearAndResyncCalendar} disabled={syncingGoogle}>
                     <Trash2 className="h-3 w-3 mr-1" /> Clear &amp; Re-sync
                   </Button>
@@ -471,20 +471,20 @@ function Integrations() {
         </div>
 
         {/* Slack Integration */}
-        <div className="flex flex-col justify-between rounded-lg border bg-background p-6 shadow-sm">
-          <div>
-            <div className="flex items-center justify-between">
-              <span className="flex h-11 w-11 items-center justify-center rounded-md bg-purple-50 text-purple-600">
+        <div className="flex min-w-0 flex-col justify-between rounded-lg border bg-background p-5 shadow-sm sm:p-6">
+          <div className="min-w-0">
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-md bg-purple-50 text-purple-600">
                 <Hash className="h-6 w-6" />
               </span>
               {config.slackConnected && (
-                <span className="flex items-center gap-1 text-xs font-semibold text-emerald-600">
+                <span className="flex shrink-0 items-center gap-1 text-xs font-semibold text-emerald-600">
                   <Check className="h-3.5 w-3.5" /> Connected
                 </span>
               )}
             </div>
             <h3 className="mt-4 text-lg font-bold">Slack Workspace</h3>
-            <p className="mt-2 text-sm text-muted-foreground">
+            <p className="mt-2 break-words text-sm text-muted-foreground">
               Fetches course channels from your Slack workspace as Subjects and reads messages for pre-reads &amp; deadlines.
             </p>
             {config.slackConnected && (
@@ -501,38 +501,42 @@ function Integrations() {
               </div>
             )}
           </div>
-          <div className="mt-6 flex gap-2">
+          <div className="mt-6 space-y-2">
             {config.slackConnected ? (
               <>
-                <Button
-                  variant="cta"
-                  size="sm"
-                  className="flex-1 text-xs"
-                  disabled={syncingSlack}
-                  onClick={async () => {
-                    if (!config.slackBotToken) return;
-                    const tid = toast.loading("Syncing Slack channels & messages...");
-                    try {
-                      const r = await runSlackSync(config.slackBotToken);
-                      toast.dismiss(tid);
-                      if (r) {
-                        toast.success(`Synced ${r.channelsTotal} channels (${r.subjects} new Subjects) & ${r.tasks} tasks!`);
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    variant="cta"
+                    size="sm"
+                    className="flex-1 text-xs"
+                    disabled={syncingSlack}
+                    onClick={async () => {
+                      if (!config.slackBotToken) return;
+                      const tid = toast.loading("Syncing Slack channels & messages...");
+                      try {
+                        const r = await runSlackSync(config.slackBotToken);
+                        toast.dismiss(tid);
+                        if (r) {
+                          toast.success(`Synced ${r.channelsTotal} channels (${r.subjects} new Subjects) & ${r.tasks} tasks!`);
+                        }
+                      } catch (err: any) {
+                        toast.dismiss(tid);
+                        toast.error("Fetch error: " + err.message);
                       }
-                    } catch (err: any) {
-                      toast.dismiss(tid);
-                      toast.error("Fetch error: " + err.message);
-                    }
-                  }}
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 mr-1.5 ${syncingSlack ? "animate-spin" : ""}`} />
-                  {syncingSlack ? "Syncing..." : "Sync Slack Channels"}
-                </Button>
-                <Button variant="outline" size="sm" className="text-xs" onClick={() => setIsSlackModalOpen(true)}>
-                  Change Token
-                </Button>
-                <Button variant="ghost" size="sm" className="text-xs text-red-600 hover:text-red-700" onClick={disconnectSlack}>
-                  Disconnect
-                </Button>
+                    }}
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 mr-1.5 ${syncingSlack ? "animate-spin" : ""}`} />
+                    {syncingSlack ? "Syncing..." : "Sync Slack Channels"}
+                  </Button>
+                  <Button variant="outline" size="sm" className="text-xs" onClick={() => setIsSlackModalOpen(true)}>
+                    Change Token
+                  </Button>
+                </div>
+                <div className="flex justify-end pt-1">
+                  <Button variant="ghost" size="sm" className="h-7 px-2 text-[11px] text-red-600 hover:text-red-700" onClick={disconnectSlack}>
+                    Disconnect
+                  </Button>
+                </div>
               </>
             ) : (
               <Button variant="cta" size="sm" className="w-full text-xs" onClick={() => setIsSlackModalOpen(true)}>

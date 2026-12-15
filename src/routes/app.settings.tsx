@@ -44,15 +44,15 @@ function Settings() {
   return (
     <div className="space-y-8">
       <h1 className="text-3xl font-extrabold">Settings</h1>
-      <form onSubmit={save} className="max-w-xl space-y-4 rounded-lg bg-background p-6">
+      <form onSubmit={save} className="max-w-xl space-y-4 rounded-lg border bg-background p-6">
         <h2 className="text-lg font-bold">Profile</h2>
-        <div className="space-y-1.5"><Label>Email</Label><Input disabled value={me?.user?.email ?? ""} /></div>
+        <div className="space-y-1.5"><Label>Email</Label><Input disabled className="bg-surface text-muted-foreground" value={me?.user?.email ?? ""} /></div>
         <div className="space-y-1.5"><Label>Full name</Label><Input value={f.full_name} onChange={(e) => setF({ ...f, full_name: e.target.value })} /></div>
         <div className="space-y-1.5"><Label>Institution</Label><Input placeholder="e.g. IIM Calcutta" value={f.institution} onChange={(e) => setF({ ...f, institution: e.target.value })} /></div>
         <div className="space-y-1.5"><Label>Programme</Label><Input placeholder="e.g. MBA 2026–28" value={f.programme} onChange={(e) => setF({ ...f, programme: e.target.value })} /></div>
         <Button type="submit">Save profile</Button>
       </form>
-      <div className="max-w-xl rounded-lg bg-background p-6">
+      <div className="max-w-xl rounded-lg border bg-background p-6">
         <h2 className="text-lg font-bold">Access Tier</h2>
         <p className="mt-2 text-sm">Status: <span className="font-semibold text-emerald-600">Full Access Active</span> (All features unlocked, no subscription required)</p>
         <p className="mt-2 text-sm text-muted-foreground">You have unrestricted access to all current and upcoming academic management tools.</p>

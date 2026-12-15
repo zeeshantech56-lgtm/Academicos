@@ -107,12 +107,12 @@ function AppLayout() {
           </button>
         </div>
       )}
-      <div className="flex-1">
+      <div className="min-w-0 flex-1 overflow-x-hidden">
         <div className="flex h-14 items-center border-b bg-background px-4 lg:hidden">
           <button onClick={() => setOpen(true)} aria-label="Menu"><Menu /></button>
           <div className="ml-4"><Logo /></div>
         </div>
-        <main className={cn("mx-auto max-w-6xl p-5 md:p-10")}>
+        <main className={cn("mx-auto w-full min-w-0 max-w-6xl p-4 sm:p-6 lg:p-10")}>
           <Outlet />
         </main>
       </div>

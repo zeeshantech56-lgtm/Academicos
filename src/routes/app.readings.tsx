@@ -40,17 +40,17 @@ function Page() {
   }, [data, calendarSubjectIds, subjectFilter]);
 
   return (
-    <div className="space-y-6">
+    <div className="min-w-0 space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
+        <div className="min-w-0">
           <h1 className="text-3xl font-extrabold">Readings</h1>
-          <p className="mt-1 text-sm text-muted-foreground">
+          <p className="mt-1 break-words text-sm text-muted-foreground">
             {calendarSubjectIds.size > 0
               ? `Pre-reads & post-reads filtered strictly to your ${calendarSubjects.length} Google Calendar subjects.`
               : "All pre-reads and post-reads."}
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Button variant="outline" size="sm" asChild>
             <Link to="/app/calendar">
               <Calendar className="h-4 w-4 mr-1.5" /> View on Calendar
@@ -90,15 +90,15 @@ function Page() {
                 key={s.id}
                 onClick={() => setSubjectFilter(s.id)}
                 className={cn(
-                  "flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors",
+                  "flex max-w-full items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors",
                   subjectFilter === s.id
                     ? "border-primary bg-primary text-primary-foreground"
                     : "bg-background text-foreground hover:bg-surface"
                 )}
               >
-                <span className={cn("h-2 w-2 rounded-full", SUBJECT_COLORS[s.color] || "bg-primary")} />
-                {s.name}
-                <span className="opacity-70">({count})</span>
+                <span className={cn("h-2 w-2 shrink-0 rounded-full", SUBJECT_COLORS[s.color] || "bg-primary")} />
+                <span className="truncate">{s.name}</span>
+                <span className="shrink-0 opacity-70">({count})</span>
               </button>
             );
           })}

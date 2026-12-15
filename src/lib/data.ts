@@ -70,6 +70,66 @@ export const KIND_LABEL: Record<string, string> = {
   announcement: "Announcement",
 };
 
+const SLACK_EMOJI_MAP: Record<string, string> = {
+  blush: "😊",
+  smile: "😄",
+  grin: "😁",
+  cherry_blossom: "🌸",
+  sparkles: "✨",
+  wave: "👋",
+  tada: "🎉",
+  books: "📚",
+  book: "📖",
+  memo: "📝",
+  calendar: "📅",
+  pushpin: "📌",
+  bulb: "💡",
+  warning: "⚠️",
+  bell: "🔔",
+  rocket: "🚀",
+  fire: "🔥",
+  thumbsup: "👍",
+  "+1": "👍",
+  clap: "👏",
+  pray: "🙏",
+  point_right: "👉",
+  white_check_mark: "✅",
+};
+
+export function decodeDisplayText(raw: string): string {
+  if (!raw) return "";
+  return raw
+    .replace(/&amp;apos;|&#39;|&apos;/gi, "'")
+    .replace(/&amp;quot;|&quot;/gi, '"')
+    .replace(/&amp;amp;|&amp;/gi, "&")
+    .replace(/&amp;lt;|&lt;/gi, "<")
+    .replace(/&amp;gt;|&gt;/gi, ">")
+    .replace(/:([a-z0-9_+-]+):/gi, (_, name: string) => {
+      const key = name.toLowerCase();
+      return SLACK_EMOJI_MAP[key] ?? "";
+    })
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function formatTaskDisplay(title: string, notes?: string | null): { title: string; url: string | null } {
+  const raw = decodeDisplayText(title || "");
+  const parenUrlMatch = raw.match(/\((https?:\/\/[^\s)]+)\)/i);
+  const inlineUrlMatch = raw.match(/https?:\/\/\S+/i);
+  const notesUrlMatch = (notes || "").match(/https?:\/\/[^\s)>]+/i);
+  const url = parenUrlMatch?.[1] || inlineUrlMatch?.[0] || notesUrlMatch?.[0] || null;
+
+  let clean = raw
+    .replace(/\s*\(https?:\/\/[^\s)]+\)/gi, "")
+    .replace(/\s*https?:\/\/\S+/gi, "")
+    .replace(/\(\s*$/, "")
+    .replace(/^File:\s*/i, "")
+    .trim();
+
+  if (!clean) clean = raw;
+  return { title: clean, url };
+}
+
 export const subjectsQuery = queryOptions({
   queryKey: ["subjects"],
   queryFn: async (): Promise<Subject[]> => {

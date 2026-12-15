@@ -1,5 +1,6 @@
 import { auth, db } from "@/lib/firebase";
 import { collection, getDocs, query, where, addDoc, updateDoc, doc, deleteDoc } from "firebase/firestore";
+import { decodeDisplayText } from "@/lib/data";
 import type { GoogleCalendarListItem } from "@/lib/integrationsConfig";
 
 export interface SlackSyncReport {
@@ -184,9 +185,9 @@ export function matchSubjectForText(
   return bestId;
 }
 
-// Clean Slack mrkdwn syntax (<#C|name>, <url|label>, <@U>) into readable text
+// Clean Slack mrkdwn syntax (<#C|name>, <url|label>, <@U>) and decode entities/shortcodes into readable text
 export function cleanSlackText(raw: string): string {
-  return raw
+  const cleaned = raw
     .replace(/<#[A-Z0-9]+\|([^>]+)>/g, "#$1")
     .replace(/<(https?:\/\/[^|>]+)\|([^>]+)>/g, "$2 ($1)")
     .replace(/<(https?:\/\/[^>]+)>/g, "$1")
@@ -194,6 +195,7 @@ export function cleanSlackText(raw: string): string {
     .replace(/<!channel>|<!here>|<!everyone>/g, "")
     .replace(/\s+/g, " ")
     .trim();
+  return decodeDisplayText(cleaned);
 }
 
 // Extract readable text + attached file titles from a Slack message object
@@ -209,7 +211,8 @@ export function extractSlackMessageContent(msg: any): string {
   if (Array.isArray(msg.files)) {
     for (const f of msg.files) {
       if (f.title || f.name) {
-        parts.push(`File: ${f.title || f.name}${f.permalink ? ` (${f.permalink})` : ""}`);
+        parts.push(`${f.title || f.name}`);
+        if (f.permalink) parts.push(f.permalink);
       }
     }
   }

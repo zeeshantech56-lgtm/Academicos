@@ -60,13 +60,13 @@ function Home() {
               ["Marketing Mgmt", "Pre-read: Kotler Ch. 4", "Before 10 AM class", "medium"],
               ["Business Analytics", "Problem set 3", "Due Thu", "low"],
             ].map(([s, t, d, p]) => (
-              <div key={t} className="flex items-center gap-4 border-b py-3 last:border-0">
-                <span className={p === "high" ? "h-2.5 w-2.5 rounded-full bg-cta" : p === "medium" ? "h-2.5 w-2.5 rounded-full bg-primary" : "h-2.5 w-2.5 rounded-full bg-periwinkle"} />
-                <div className="flex-1">
+              <div key={t} className="flex items-center gap-3 border-b py-3 last:border-0 sm:gap-4">
+                <span className={p === "high" ? "h-2.5 w-2.5 shrink-0 rounded-full bg-cta" : p === "medium" ? "h-2.5 w-2.5 shrink-0 rounded-full bg-primary" : "h-2.5 w-2.5 shrink-0 rounded-full bg-periwinkle"} />
+                <div className="min-w-0 flex-1">
                   <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">{s}</p>
-                  <p className="font-medium">{t}</p>
+                  <p className="truncate font-medium">{t}</p>
                 </div>
-                <span className="text-sm text-muted-foreground">{d}</span>
+                <span className="shrink-0 whitespace-nowrap text-xs text-muted-foreground sm:text-sm">{d}</span>
               </div>
             ))}
           </div>

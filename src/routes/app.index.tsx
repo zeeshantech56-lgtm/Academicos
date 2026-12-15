@@ -147,9 +147,9 @@ function Dashboard() {
   }
 
   return (
-    <div className="space-y-10">
+    <div className="min-w-0 space-y-10">
       <div className="flex flex-wrap items-end justify-between gap-4">
-        <div>
+        <div className="min-w-0">
           <p className="text-sm text-muted-foreground">
             {now.toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" })}
           </p>
@@ -172,11 +172,11 @@ function Dashboard() {
         </div>
       </div>
 
-      <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+      <div className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
         {stats.map((s) => (
-          <div key={s.label} className={s.alert ? "rounded-lg bg-cta p-5 text-cta-foreground" : "rounded-lg border bg-background p-5"}>
-            <p className="font-display text-4xl font-extrabold tabular-nums">{s.value}</p>
-            <p className={s.alert ? "mt-1 text-sm text-cta-foreground/80" : "mt-1 text-sm text-muted-foreground"}>{s.label}</p>
+          <div key={s.label} className={s.alert ? "min-w-0 rounded-lg bg-cta p-4 sm:p-5 text-cta-foreground" : "min-w-0 rounded-lg border bg-background p-4 sm:p-5"}>
+            <p className="font-display text-3xl sm:text-4xl font-extrabold tabular-nums">{s.value}</p>
+            <p className={s.alert ? "mt-1 text-xs sm:text-sm text-cta-foreground/80" : "mt-1 text-xs sm:text-sm text-muted-foreground"}>{s.label}</p>
           </div>
         ))}
       </div>
@@ -197,20 +197,20 @@ function Dashboard() {
       )}
 
       {/* Schedule Banner */}
-      <section className="rounded-lg border bg-background p-6 shadow-sm">
+      <section className="min-w-0 rounded-lg border bg-background p-4 sm:p-6 shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b pb-4">
-          <div>
+          <div className="min-w-0">
             <h2 className="flex items-center gap-2 text-lg font-bold">
-              <Calendar className="h-5 w-5 text-primary" />
-              Today's Schedule &amp; Upcoming Classes
+              <Calendar className="h-5 w-5 shrink-0 text-primary" />
+              <span>Today's Schedule &amp; Upcoming Classes</span>
             </h2>
-            <p className="mt-0.5 text-xs text-muted-foreground">
+            <p className="mt-0.5 break-words text-xs text-muted-foreground">
               {config.googleConnected
                 ? `Synced with Google Calendar (${config.googleEmail || "connected"}) · linked to Slack subjects`
                 : "Connect Google Calendar to automatically pull your class timetable"}
             </p>
           </div>
-          <Button variant="ghost" size="sm" asChild>
+          <Button variant="ghost" size="sm" asChild className="shrink-0">
             <Link to="/app/calendar" className="text-xs font-semibold text-primary">
               Full Schedule →
             </Link>
@@ -231,35 +231,35 @@ function Dashboard() {
             {todayEvents.length > 0 && (
               <div>
                 <p className="mb-2 text-xs font-bold uppercase tracking-wider text-primary">Today</p>
-                <div className="divide-y rounded-md border">
+                <div className="divide-y overflow-hidden rounded-md border">
                   {todayEvents.map((ev) => {
                     const subj = ev.subject_id ? bySubject[ev.subject_id] : null;
                     return (
-                      <div key={ev.id} className="flex items-center justify-between px-4 py-3">
-                        <div className="flex items-center gap-3 min-w-0">
+                      <div key={ev.id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-3 sm:flex-nowrap sm:px-4">
+                        <div className="flex min-w-0 flex-1 items-center gap-3">
                           <span className={cn("h-3 w-3 shrink-0 rounded-full", subj ? SUBJECT_COLORS[subj.color] || "bg-primary" : "bg-primary")} />
-                          <div className="min-w-0">
+                          <div className="min-w-0 flex-1">
                             <p className="truncate text-sm font-semibold text-foreground">{ev.title}</p>
                             <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                               {subj && (
-                                <span className="inline-flex items-center gap-0.5 font-medium text-primary">
-                                  {subj.slack_channel_name ? <Hash className="h-3 w-3" /> : null}
-                                  {subj.name}
+                                <span className="inline-flex max-w-full items-center gap-0.5 truncate font-medium text-primary">
+                                  {subj.slack_channel_name ? <Hash className="h-3 w-3 shrink-0" /> : null}
+                                  <span className="truncate">{subj.name}</span>
                                 </span>
                               )}
                               <span className="capitalize">{ev.type}</span>
                             </div>
                           </div>
                         </div>
-                        <div className="flex items-center gap-4 text-xs text-muted-foreground">
-                          <span className="flex items-center gap-1 font-medium text-foreground">
-                            <Clock className="h-3.5 w-3.5 text-muted-foreground" />
+                        <div className="flex shrink-0 items-center gap-3 text-xs text-muted-foreground">
+                          <span className="flex items-center gap-1 whitespace-nowrap font-medium text-foreground">
+                            <Clock className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
                             {formatTimeRange(ev.start_at, ev.end_at)}
                           </span>
                           {ev.location && (
-                            <span className="hidden items-center gap-1 sm:flex">
-                              <MapPin className="h-3.5 w-3.5" />
-                              {ev.location}
+                            <span className="hidden max-w-[140px] items-center gap-1 truncate sm:flex">
+                              <MapPin className="h-3.5 w-3.5 shrink-0" />
+                              <span className="truncate">{ev.location}</span>
                             </span>
                           )}
                         </div>
@@ -275,28 +275,28 @@ function Dashboard() {
                 <p className="mb-2 text-xs font-bold uppercase tracking-wider text-muted-foreground">
                   Upcoming This Week
                 </p>
-                <div className="divide-y rounded-md border">
+                <div className="divide-y overflow-hidden rounded-md border">
                   {upcomingEvents.map((ev) => {
                     const subj = ev.subject_id ? bySubject[ev.subject_id] : null;
                     const d = new Date(ev.start_at);
                     return (
-                      <div key={ev.id} className="flex items-center justify-between px-4 py-2.5">
-                        <div className="flex items-center gap-3 min-w-0">
+                      <div key={ev.id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 sm:flex-nowrap sm:px-4">
+                        <div className="flex min-w-0 flex-1 items-center gap-3">
                           <span className={cn("h-2.5 w-2.5 shrink-0 rounded-full", subj ? SUBJECT_COLORS[subj.color] || "bg-primary" : "bg-primary")} />
-                          <div className="min-w-0">
+                          <div className="min-w-0 flex-1">
                             <p className="truncate text-sm font-medium text-foreground">{ev.title}</p>
-                            <p className="flex items-center gap-2 text-xs text-muted-foreground">
-                              <span>{d.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" })}</span>
+                            <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
+                              <span className="shrink-0">{d.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" })}</span>
                               {subj && (
-                                <span className="inline-flex items-center gap-0.5 font-medium text-primary">
-                                  · {subj.slack_channel_name ? <Hash className="h-3 w-3" /> : null}
-                                  {subj.name}
+                                <span className="inline-flex min-w-0 items-center gap-0.5 truncate font-medium text-primary">
+                                  · {subj.slack_channel_name ? <Hash className="h-3 w-3 shrink-0" /> : null}
+                                  <span className="truncate">{subj.name}</span>
                                 </span>
                               )}
                             </p>
                           </div>
                         </div>
-                        <span className="ml-3 shrink-0 text-xs font-medium text-muted-foreground">
+                        <span className="shrink-0 whitespace-nowrap text-xs font-medium text-muted-foreground sm:ml-3">
                           {formatTimeRange(ev.start_at, ev.end_at)}
                         </span>
                       </div>
@@ -311,11 +311,11 @@ function Dashboard() {
 
       {/* Priorities and Next 7 Days */}
       <section className="grid gap-8 lg:grid-cols-5">
-        <div className="lg:col-span-3">
+        <div className="min-w-0 lg:col-span-3">
           <h2 className="mb-3 text-xl font-bold">Today's priorities</h2>
           <TaskList tasks={today} empty="Nothing due today. Add an item or enjoy the breathing room." />
         </div>
-        <div className="lg:col-span-2">
+        <div className="min-w-0 lg:col-span-2">
           <h2 className="mb-3 text-xl font-bold">Next 7 days</h2>
           <TaskList tasks={upcoming} empty="No deadlines in the coming week." />
         </div>
