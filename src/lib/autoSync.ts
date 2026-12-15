@@ -470,6 +470,7 @@ export async function syncRealSlack(token: string): Promise<SlackSyncReport> {
       token.startsWith("xoxp-") &&
       ((sChanId && !memberChannelIds.has(sChanId)) ||
         (sChanName && NON_SUBJECT_CHANNELS.has(sChanName)) ||
+        (sChanId && subjectByChannelId.has(sChanId)) ||
         (!sChanId && subjectMap.has(subjName.toLowerCase())))
     ) {
       await deleteDoc(doc(db, "subjects", d.id));
