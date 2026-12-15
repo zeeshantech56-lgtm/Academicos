@@ -312,19 +312,41 @@ export function parseAcademicMessage(
     d.setHours(23, 59, 0, 0);
     due_at = d.toISOString();
   } else {
-    const d = new Date(baseDate);
-    d.setDate(d.getDate() + (kind === "pre_read" ? 1 : 2));
-    d.setHours(kind === "pre_read" ? 9 : 23, 59, 0, 0);
-    due_at = d.toISOString();
+    const daysMap: Record<string, number> = {
+      sunday: 0, monday: 1, tuesday: 2, wednesday: 3, thursday: 4, friday: 5, saturday: 6,
+    };
+    let matchedWeekday = false;
+    for (const [dayName, dayNum] of Object.entries(daysMap)) {
+      if (new RegExp(`\\b${dayName}\\b`).test(lower)) {
+        const d = new Date(baseDate);
+        const diff = (dayNum + 7 - d.getDay()) % 7 || 7;
+        d.setDate(d.getDate() + diff);
+        d.setHours(kind === "pre_read" ? 9 : 23, 59, 0, 0);
+        due_at = d.toISOString();
+        matchedWeekday = true;
+        break;
+      }
+    }
+    if (!matchedWeekday) {
+      const d = new Date(baseDate);
+      d.setDate(d.getDate() + (kind === "pre_read" ? 1 : 2));
+      d.setHours(kind === "pre_read" ? 9 : 23, 59, 0, 0);
+      due_at = d.toISOString();
+    }
   }
 
-  // Extract clean title for DOT assessment posts
+  // Extract clean title for DOT assessment posts or meaningful first line (skipping greetings)
   const dotTitleMatch = rawText.match(/\*(?:New assessment posted|Reminder — assessment open|Closing in ~?\d+ hours):\*\s*\*([^*]+)\*/i);
+  const greetingPattern = /^(?:hello|hi|hey|good morning|good afternoon|good evening)(?:\s+(?:everyone|all|people|guys|neos|folks|team|students))?[,!.:]*$/i;
   const lines = rawText
     .split("\n")
-    .map((l) => cleanSlackText(l))
-    .filter(Boolean);
-  let title = dotTitleMatch?.[1]?.trim() || lines[0] || text.substring(0, 85);
+    .map((l) => cleanSlackText(l).replace(/\*+/g, "").replace(/^:[a-z0-9_+-]+:\s*/gi, "").trim())
+    .filter((l) => l.length > 0 && !greetingPattern.test(l));
+
+  let title = dotTitleMatch?.[1]?.replace(/\*+/g, "").trim() || lines[0] || text.replace(/\*+/g, "").substring(0, 85);
+  // If first line still begins with "Hello Everyone, ...", strip the greeting prefix
+  title = title.replace(/^(?:hello|hi|hey|good morning|good afternoon|good evening)\s+(?:everyone|all|people|guys|neos|folks)[,!.:]*\s*/i, "").trim();
+  if (!title) title = text.replace(/\*+/g, "").substring(0, 85);
   if (title.length > 90) {
     title = title.substring(0, 87) + "...";
   }
@@ -422,37 +444,59 @@ export async function syncRealSlack(token: string): Promise<SlackSyncReport> {
   // Automatically clean up any leftover old mock/demo items before syncing real Slack data
   await clearMockAndDemoData();
 
+  const academicChannels = allChannels.filter(
+    (ch) => !ch.is_archived && !NON_SUBJECT_CHANNELS.has(ch.name.toLowerCase())
+  );
+  const memberChannelIds = new Set(academicChannels.map((c) => c.id));
+
   const existingSubjSnap = await getDocs(query(collection(db, "subjects"), where("user_id", "==", user.uid)));
   const subjectMap = new Map<string, { id: string; slack_channel_name?: string | null }>();
-  existingSubjSnap.docs.forEach((d) => {
+  const subjectByChannelId = new Map<string, { id: string; name: string; slack_channel_name?: string | null }>();
+  for (const d of existingSubjSnap.docs) {
     const data = d.data();
-    subjectMap.set(((data["name"] as string) || "").toLowerCase(), {
+    const sChanId = data["slack_channel_id"] as string | undefined;
+    // When using xoxp- (users.conversations), prune stale subjects from other batches the user isn't in
+    if (token.startsWith("xoxp-") && sChanId && !memberChannelIds.has(sChanId)) {
+      await deleteDoc(doc(db, "subjects", d.id));
+      continue;
+    }
+    const subjName = (data["name"] as string) || "";
+    const info = {
       id: d.id,
+      name: subjName,
       slack_channel_name: (data["slack_channel_name"] as string) || null,
-    });
-  });
+    };
+    subjectMap.set(subjName.toLowerCase(), info);
+    if (sChanId) subjectByChannelId.set(sChanId, info);
+  }
 
   const existingTaskSnap = await getDocs(query(collection(db, "tasks"), where("user_id", "==", user.uid)));
-  const existingTasks = new Set(existingTaskSnap.docs.map((d) => d.data()["title"] as string));
+  const existingTasks = new Set<string>();
+  for (const d of existingTaskSnap.docs) {
+    const data = d.data();
+    const src = (data["source"] as string) || "";
+    // Refresh open Slack-synced tasks cleanly so old noisy/pre-parser items are replaced accurately
+    if (token.startsWith("xoxp-") && src.startsWith("Slack (") && data["status"] !== "done") {
+      await deleteDoc(doc(db, "tasks", d.id));
+      continue;
+    }
+    existingTasks.add(data["title"] as string);
+  }
 
   const colors = ["blue", "red", "lavender", "periwinkle", "navy"];
-  let colorIndex = existingSubjSnap.size;
+  let colorIndex = subjectMap.size;
 
   let createdSubjects = 0;
   let createdTasks = 0;
   let channelsReadable = 0;
   const unjoinedChannels: string[] = [];
 
-  const academicChannels = allChannels.filter(
-    (ch) => !ch.is_archived && !NON_SUBJECT_CHANNELS.has(ch.name.toLowerCase())
-  );
-
   // First ensure all academic channels exist as Subjects
   const channelsToScan: { ch: any; subjectId: string | null }[] = [];
 
   for (const ch of academicChannels) {
     const { name: subjectName, code: subjectCode } = cleanSubjectName(ch.name);
-    const existing = subjectMap.get(subjectName.toLowerCase());
+    const existing = subjectByChannelId.get(ch.id) || subjectMap.get(subjectName.toLowerCase());
     let subjectId = existing?.id;
 
     if (!subjectId) {
@@ -470,11 +514,14 @@ export async function syncRealSlack(token: string): Promise<SlackSyncReport> {
       subjectMap.set(subjectName.toLowerCase(), { id: subjectId, slack_channel_name: ch.name });
       createdSubjects++;
       colorIndex++;
-    } else if (!existing?.slack_channel_name) {
+    } else if (!existing?.slack_channel_name || (existing as any).name !== subjectName) {
       await updateDoc(doc(db, "subjects", subjectId), {
+        name: subjectName,
+        code: subjectCode,
         slack_channel_id: ch.id,
         slack_channel_name: ch.name,
       });
+      subjectMap.set(subjectName.toLowerCase(), { id: subjectId, slack_channel_name: ch.name });
     }
     channelsToScan.push({ ch, subjectId });
   }
@@ -492,7 +539,7 @@ export async function syncRealSlack(token: string): Promise<SlackSyncReport> {
     slack_channel_name: info.slack_channel_name || null,
   }));
 
-  const cutoffMs = Date.now() - 45 * 24 * 60 * 60 * 1000;
+  const cutoffMs = Date.now() - 21 * 24 * 60 * 60 * 1000;
 
   for (const { ch, subjectId } of channelsToScan) {
     try {
@@ -559,9 +606,9 @@ export async function syncRealSlack(token: string): Promise<SlackSyncReport> {
           if (!isAcademic) continue;
 
           const parsed = parseAcademicMessage(content, msg.ts);
-          // Skip very old messages whose extracted due date is more than 30 days in the past
+          // Skip old messages from previous months whose due date has already passed (> 7 days ago)
           const dueMs = parsed.due_at ? new Date(parsed.due_at).getTime() : msgMs;
-          if (msgMs < cutoffMs && dueMs < Date.now() - 14 * 24 * 60 * 60 * 1000) continue;
+          if (msgMs < cutoffMs && dueMs < Date.now() - 7 * 24 * 60 * 60 * 1000) continue;
 
           const resolvedSubjectId = subjectId || matchSubjectForText(content, subjectsForMatch);
 
