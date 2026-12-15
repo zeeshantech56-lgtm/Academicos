@@ -11,6 +11,7 @@ import { TaskList } from "@/components/app/TaskList";
 import { meQuery, tasksQuery, subjectsQuery, calendarEventsQuery, SUBJECT_COLORS } from "@/lib/data";
 import {
   DEFAULT_INTEGRATION_CONFIG,
+  getLocalIntegrationConfig,
   isGoogleTokenValid,
   loadIntegrationConfig,
   requestFreshGoogleCalendarToken,
@@ -45,7 +46,9 @@ function Dashboard() {
   const { data: subjects = [] } = useQuery(subjectsQuery);
   const { data: calendarEvents = [] } = useQuery(calendarEventsQuery);
 
-  const [config, setConfig] = useState<IntegrationConfig>(DEFAULT_INTEGRATION_CONFIG);
+  const [config, setConfig] = useState<IntegrationConfig>(() =>
+    auth.currentUser ? getLocalIntegrationConfig(auth.currentUser.uid) : DEFAULT_INTEGRATION_CONFIG
+  );
   const [syncing, setSyncing] = useState(false);
 
   useEffect(() => {

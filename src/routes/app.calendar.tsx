@@ -42,6 +42,7 @@ import {
 } from "@/lib/data";
 import {
   DEFAULT_INTEGRATION_CONFIG,
+  getLocalIntegrationConfig,
   isGoogleTokenValid,
   loadIntegrationConfig,
   requestFreshGoogleCalendarToken,
@@ -86,7 +87,9 @@ function CalendarPage() {
   const { data: tasks = [] } = useQuery(tasksQuery);
   const qc = useQueryClient();
 
-  const [config, setConfig] = useState<IntegrationConfig>(DEFAULT_INTEGRATION_CONFIG);
+  const [config, setConfig] = useState<IntegrationConfig>(() =>
+    auth.currentUser ? getLocalIntegrationConfig(auth.currentUser.uid) : DEFAULT_INTEGRATION_CONFIG
+  );
   const [syncingGoogle, setSyncingGoogle] = useState(false);
   const [viewMode, setViewMode] = useState<"week" | "list">("week");
   const [weekStart, setWeekStart] = useState<Date>(() => getMondayOfWeek(new Date()));

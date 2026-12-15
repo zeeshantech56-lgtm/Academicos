@@ -21,6 +21,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
   DEFAULT_INTEGRATION_CONFIG,
+  getLocalIntegrationConfig,
   isGoogleTokenValid,
   loadIntegrationConfig,
   requestFreshGoogleCalendarToken,
@@ -38,8 +39,12 @@ export const Route = createFileRoute("/app/integrations")({ component: Integrati
 
 function Integrations() {
   const qc = useQueryClient();
-  const [config, setConfig] = useState<IntegrationConfig>(DEFAULT_INTEGRATION_CONFIG);
-  const [slackTokenInput, setSlackTokenInput] = useState("");
+  const [config, setConfig] = useState<IntegrationConfig>(() =>
+    auth.currentUser ? getLocalIntegrationConfig(auth.currentUser.uid) : DEFAULT_INTEGRATION_CONFIG
+  );
+  const [slackTokenInput, setSlackTokenInput] = useState(() =>
+    auth.currentUser ? getLocalIntegrationConfig(auth.currentUser.uid).slackBotToken || "" : ""
+  );
   const [isSlackModalOpen, setIsSlackModalOpen] = useState(false);
   const [syncingAll, setSyncingAll] = useState(false);
   const [syncingGoogle, setSyncingGoogle] = useState(false);
