@@ -26,6 +26,7 @@ const NON_SUBJECT_CHANNELS = new Set([
   "daadi-maa-ke-nuske",
   "library-ledger",
   "all-crucible",
+  "crucible-neo-batch",
   "teaching-assistants",
   "quant-me-in",
   "quant-querors",
@@ -33,11 +34,13 @@ const NON_SUBJECT_CHANNELS = new Set([
   "general",
   "random",
   "pg",
+  "pg-neo",
 ]);
 
 // General announcement channels to scan for tasks/readings even though they aren't a single Subject
 const ANNOUNCEMENT_SCAN_CHANNELS = new Set([
   "all-crucible",
+  "crucible-neo-batch",
   "teaching-assistants",
 ]);
 
@@ -105,9 +108,15 @@ const STOP_WORDS = new Set([
   "reading", "book", "hour", "neo", "lunch", "break", "demo", "day", "session",
 ]);
 
-// Map Slack channel name to clean academic Subject Name & Code
+// Map Slack channel name to clean academic Subject Name & Code (strips batch suffixes -neo, -n, -all)
 export function cleanSubjectName(channelName: string): { name: string; code: string } {
-  const words = channelName.split(/[-_]/).filter(Boolean);
+  const rawWords = channelName.split(/[-_]/).filter(Boolean);
+  const last = rawWords[rawWords.length - 1]?.toLowerCase();
+  const words =
+    rawWords.length > 1 && (last === "neo" || last === "n" || last === "all")
+      ? rawWords.slice(0, -1)
+      : rawWords;
+
   const formatted = words
     .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
     .join(" ");
@@ -220,21 +229,27 @@ export function parseAcademicMessage(
     lower.includes("pre read") ||
     lower.includes("preread") ||
     lower.includes("reading for class") ||
+    lower.includes("reading hour") ||
     lower.includes("before class") ||
     lower.includes("read chapter") ||
     lower.includes("reading material") ||
     lower.includes("case study") ||
-    lower.includes("hbr")
+    lower.includes("hbr") ||
+    lower.includes("read this article") ||
+    lower.includes("read any news article")
   ) {
     kind = "pre_read";
   } else if (
     lower.includes("post-read") ||
     lower.includes("post read") ||
     lower.includes("postread") ||
+    lower.includes("recap sheet") ||
     lower.includes("recap") ||
+    lower.includes("post class") ||
     lower.includes("supplementary") ||
-    lower.includes("slides") ||
-    lower.includes("deck shared")
+    lower.includes("session presentations") ||
+    lower.includes("session ppt") ||
+    lower.includes(".pptx")
   ) {
     kind = "post_read";
   } else if (lower.includes("announcement") || lower.includes("reminder") || lower.includes("note:") || lower.includes("fyi")) {
@@ -248,23 +263,36 @@ export function parseAcademicMessage(
     lower.includes("quiz") ||
     lower.includes("graded") ||
     lower.includes("final submission") ||
+    lower.includes("submission deadline") ||
     lower.includes("asap") ||
-    lower.includes("deadline")
+    lower.includes("deadline") ||
+    lower.includes("non-negotiable")
   ) {
     priority = "high";
-  } else if (lower.includes("optional") || lower.includes("extra") || lower.includes("fyi")) {
+  } else if (lower.includes("optional") || lower.includes("extra") || lower.includes("fyi") || kind === "post_read") {
     priority = "low";
   }
 
   const baseDate = slackTs ? new Date(parseFloat(slackTs) * 1000) : new Date();
   let due_at: string | null = null;
 
-  // Check for explicit month/day mentions like "16 Dec", "Dec 18", "17th December"
+  // Check for explicit Crucible DOT deadline e.g. "Submission deadline: *21 Dec, 9:00 PM*"
   const monthNames = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+  const dotMatch = text.match(/Submission deadline:\s*\*?(\d{1,2})\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*(?:,\s*(\d{1,2}):(\d{2})\s*(AM|PM))?/i);
   const dateMatch1 = lower.match(/\b(\d{1,2})(?:st|nd|rd|th)?\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b/);
   const dateMatch2 = lower.match(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+(\d{1,2})(?:st|nd|rd|th)?\b/);
 
-  if (dateMatch1) {
+  if (dotMatch) {
+    const day = parseInt(dotMatch[1]!, 10);
+    const month = monthNames.indexOf(dotMatch[2]!.toLowerCase());
+    let hour = dotMatch[3] ? parseInt(dotMatch[3], 10) : 23;
+    const min = dotMatch[4] ? parseInt(dotMatch[4], 10) : 59;
+    const ampm = dotMatch[5]?.toUpperCase();
+    if (ampm === "PM" && hour < 12) hour += 12;
+    if (ampm === "AM" && hour === 12) hour = 0;
+    const d = new Date(baseDate.getFullYear(), month, day, hour, min, 0, 0);
+    due_at = d.toISOString();
+  } else if (dateMatch1) {
     const day = parseInt(dateMatch1[1]!, 10);
     const month = monthNames.indexOf(dateMatch1[2]!);
     const d = new Date(baseDate.getFullYear(), month, day, kind === "pre_read" ? 9 : 23, 59, 0, 0);
@@ -279,7 +307,7 @@ export function parseAcademicMessage(
     d.setDate(d.getDate() + 1);
     d.setHours(kind === "pre_read" ? 9 : 23, 59, 0, 0);
     due_at = d.toISOString();
-  } else if (lower.includes("tonight") || lower.includes("today")) {
+  } else if (lower.includes("tonight") || lower.includes("today") || lower.includes("eod")) {
     const d = new Date(baseDate);
     d.setHours(23, 59, 0, 0);
     due_at = d.toISOString();
@@ -290,11 +318,13 @@ export function parseAcademicMessage(
     due_at = d.toISOString();
   }
 
+  // Extract clean title for DOT assessment posts
+  const dotTitleMatch = rawText.match(/\*(?:New assessment posted|Reminder — assessment open|Closing in ~?\d+ hours):\*\s*\*([^*]+)\*/i);
   const lines = rawText
     .split("\n")
     .map((l) => cleanSlackText(l))
     .filter(Boolean);
-  let title = lines[0] || text.substring(0, 85);
+  let title = dotTitleMatch?.[1]?.trim() || lines[0] || text.substring(0, 85);
   if (title.length > 90) {
     title = title.substring(0, 87) + "...";
   }
@@ -369,8 +399,9 @@ export async function syncRealSlack(token: string): Promise<SlackSyncReport> {
 
   const allChannels: any[] = [];
   let cursor = "";
+  const listEndpoint = token.startsWith("xoxp-") ? "users.conversations" : "conversations.list";
   for (let page = 0; page < 5; page++) {
-    const listData = await callSlackApi("conversations.list", token, {
+    const listData = await callSlackApi(listEndpoint, token, {
       types: "public_channel,private_channel",
       exclude_archived: "true",
       limit: 200,
@@ -490,6 +521,12 @@ export async function syncRealSlack(token: string): Promise<SlackSyncReport> {
 
           const msgMs = msg.ts ? parseFloat(msg.ts) * 1000 : Date.now();
           const lower = content.toLowerCase();
+
+          // Skip automated results-out and feedback-form notifications (not actionable readings/assignments)
+          if (lower.includes("results are out") || lower.includes("feedback is now open")) {
+            continue;
+          }
+
           const isAcademic =
             lower.includes("pre-read") ||
             lower.includes("pre read") ||
@@ -497,10 +534,16 @@ export async function syncRealSlack(token: string): Promise<SlackSyncReport> {
             lower.includes("post-read") ||
             lower.includes("post read") ||
             lower.includes("postread") ||
+            lower.includes("recap sheet") ||
+            lower.includes("new assessment posted") ||
+            lower.includes("reminder — assessment open") ||
             lower.includes("read") ||
             lower.includes("assignment") ||
             lower.includes("submission") ||
             lower.includes("submit") ||
+            lower.includes("upload your portfolio") ||
+            lower.includes("update this sheet") ||
+            lower.includes("fill in their group") ||
             lower.includes("due") ||
             lower.includes("homework") ||
             lower.includes("exam") ||
