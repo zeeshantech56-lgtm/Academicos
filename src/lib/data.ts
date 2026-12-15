@@ -19,6 +19,8 @@ export interface Subject {
   code: string | null;
   faculty: string | null;
   color: string;
+  slack_channel_id?: string | null;
+  slack_channel_name?: string | null;
   created_at: string;
 }
 
@@ -46,6 +48,11 @@ export interface CalendarEvent {
   end_at: string;
   location?: string | null;
   type: "class" | "exam" | "deadline" | "meeting";
+  google_event_id?: string | null;
+  calendar_id?: string | null;
+  calendar_name?: string | null;
+  description?: string | null;
+  html_link?: string | null;
 }
 
 export const SUBJECT_COLORS: Record<string, string> = {
@@ -204,6 +211,10 @@ export async function addCalendarEvent(data: Omit<CalendarEvent, "id" | "user_id
     user_id: user.uid,
   });
   return docRef.id;
+}
+
+export async function updateCalendarEvent(id: string, updates: Partial<CalendarEvent>) {
+  await updateDoc(doc(db, "calendar_events", id), updates);
 }
 
 export async function deleteCalendarEvent(id: string) {

@@ -1,261 +1,299 @@
-import { createFileRoute } from "@tanstack/react-router";
+import { createFileRoute, Link } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
-import { 
-  CalendarDays, 
-  Hash, 
-  Sparkles, 
-  Check, 
-  RefreshCw, 
-  Zap, 
-  CheckCircle2 
+import { useQueryClient } from "@tanstack/react-query";
+import {
+  CalendarDays,
+  Hash,
+  Check,
+  RefreshCw,
+  Zap,
+  CheckCircle2,
+  AlertTriangle,
+  Link2,
+  Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
-import { doc, getDoc, setDoc } from "firebase/firestore";
-import { signInWithPopup, GoogleAuthProvider, onAuthStateChanged } from "firebase/auth";
-import { auth, db } from "@/lib/firebase";
+import { onAuthStateChanged } from "firebase/auth";
+import { auth } from "@/lib/firebase";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { 
-  syncRealGoogleCalendar, 
-  syncRealSlack 
+import {
+  DEFAULT_INTEGRATION_CONFIG,
+  isGoogleTokenValid,
+  loadIntegrationConfig,
+  requestFreshGoogleCalendarToken,
+  saveIntegrationConfig,
+  type IntegrationConfig,
+} from "@/lib/integrationsConfig";
+import {
+  clearSyncedCalendarEvents,
+  relinkCalendarEventsToSubjects,
+  syncRealGoogleCalendar,
+  syncRealSlack,
 } from "@/lib/autoSync";
 
 export const Route = createFileRoute("/app/integrations")({ component: Integrations });
 
-interface IntegrationConfig {
-  slackBotToken?: string;
-  slackConnected?: boolean;
-  googleConnected?: boolean;
-  googleEmail?: string;
-  googleAccessToken?: string;
-  aiEnabled?: boolean;
-}
-
-const STORAGE_KEY = "academic_os_integrations";
-
-function getLocalConfig(uid: string): IntegrationConfig {
-  try {
-    const raw = localStorage.getItem(`${STORAGE_KEY}_${uid}`);
-    if (raw) return JSON.parse(raw);
-  } catch (e) {
-    console.error(e);
-  }
-  return {
-    slackBotToken: "",
-    slackConnected: false,
-    googleConnected: false,
-    googleEmail: "",
-    googleAccessToken: "",
-    aiEnabled: true,
-  };
-}
-
-function setLocalConfig(uid: string, config: IntegrationConfig) {
-  try {
-    localStorage.setItem(`${STORAGE_KEY}_${uid}`, JSON.stringify(config));
-  } catch (e) {
-    console.error(e);
-  }
-}
-
 function Integrations() {
-  const [config, setConfig] = useState<IntegrationConfig>({
-    slackBotToken: "",
-    slackConnected: false,
-    googleConnected: false,
-    googleEmail: "",
-    googleAccessToken: "",
-    aiEnabled: true,
-  });
-
-  const [slackBotTokenInput, setSlackBotTokenInput] = useState("");
+  const qc = useQueryClient();
+  const [config, setConfig] = useState<IntegrationConfig>(DEFAULT_INTEGRATION_CONFIG);
+  const [slackTokenInput, setSlackTokenInput] = useState("");
   const [isSlackModalOpen, setIsSlackModalOpen] = useState(false);
   const [syncingAll, setSyncingAll] = useState(false);
+  const [syncingGoogle, setSyncingGoogle] = useState(false);
+  const [syncingSlack, setSyncingSlack] = useState(false);
   const [lastSyncResult, setLastSyncResult] = useState<string | null>(null);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (user) => {
       if (!user) return;
-      const cached = getLocalConfig(user.uid);
-      setConfig(cached);
-      setSlackBotTokenInput(cached.slackBotToken || "");
-
-      try {
-        const snap = await getDoc(doc(db, "integrations", user.uid));
-        if (snap.exists()) {
-          const remote = snap.data() as IntegrationConfig;
-          const merged = { ...cached, ...remote };
-          setConfig(merged);
-          setLocalConfig(user.uid, merged);
-          setSlackBotTokenInput(merged.slackBotToken || "");
-        }
-      } catch (e) {
-        console.warn("Firestore integrations read fallback to local cache:", e);
-      }
+      const loaded = await loadIntegrationConfig(user.uid);
+      setConfig(loaded);
+      setSlackTokenInput(loaded.slackBotToken || "");
     });
-
     return () => unsub();
   }, []);
 
-  async function saveConfig(updates: Partial<IntegrationConfig>) {
-    const user = auth.currentUser;
-    const newConfig = { ...config, ...updates };
-    setConfig(newConfig);
-
-    if (user) {
-      setLocalConfig(user.uid, newConfig);
-      try {
-        await setDoc(doc(db, "integrations", user.uid), newConfig, { merge: true });
-      } catch (e) {
-        console.warn("Firestore integrations write fallback to local cache:", e);
-      }
-    }
+  async function invalidateAllData() {
+    await Promise.all([
+      qc.invalidateQueries({ queryKey: ["subjects"] }),
+      qc.invalidateQueries({ queryKey: ["tasks"] }),
+      qc.invalidateQueries({ queryKey: ["calendarEvents"] }),
+    ]);
   }
 
-  async function connectGoogle() {
+  async function syncGoogleWithAutoRefresh(forcePrompt = false): Promise<{
+    events: number;
+    updatedEvents: number;
+    tasks: number;
+    calendarsCount: number;
+  }> {
     const user = auth.currentUser;
-    if (!user) {
-      toast.error("Please sign in before connecting services.");
-      return;
+    if (!user) throw new Error("Please sign in first.");
+
+    let currentCfg = config;
+    let token = currentCfg.googleAccessToken || "";
+
+    if (forcePrompt || !isGoogleTokenValid(currentCfg)) {
+      const fresh = await requestFreshGoogleCalendarToken(currentCfg.googleEmail || user.email || undefined);
+      token = fresh.accessToken;
+      currentCfg = await saveIntegrationConfig(user.uid, currentCfg, {
+        googleConnected: true,
+        googleEmail: fresh.email,
+        googleAccessToken: fresh.accessToken,
+        googleTokenExpiresAt: fresh.expiresAt,
+      });
+      setConfig(currentCfg);
     }
 
+    let report;
     try {
-      const provider = new GoogleAuthProvider();
-      provider.addScope("https://www.googleapis.com/auth/calendar.events.readonly");
-      provider.addScope("https://www.googleapis.com/auth/calendar.readonly");
-
-      const result = await signInWithPopup(auth, provider);
-      const credential = GoogleAuthProvider.credentialFromResult(result);
-      const accessToken = credential?.accessToken || "";
-      const email = result.user.email || user.email || "";
-
-      await saveConfig({
-        googleConnected: true,
-        googleEmail: email,
-        googleAccessToken: accessToken,
-      });
-
-      toast.success(`Google Calendar connected for ${email}!`);
-
-      if (accessToken) {
-        toast.loading("Fetching your classes and schedule from Google Calendar...");
-        try {
-          const res = await syncRealGoogleCalendar(accessToken);
-          toast.dismiss();
-          toast.success(`Imported ${res.events} calendar events and ${res.tasks} academic tasks!`);
-        } catch (calErr: any) {
-          toast.dismiss();
-          toast.error("Google Calendar fetch error: " + calErr.message);
-        }
-      }
+      report = await syncRealGoogleCalendar(token, currentCfg.googleSelectedCalendarIds);
     } catch (err: any) {
-      console.error(err);
-      if (err.code === "auth/popup-closed-by-user") {
-        toast.info("Google authentication was closed.");
+      if (err?.status === 401) {
+        const fresh = await requestFreshGoogleCalendarToken(currentCfg.googleEmail || user.email || undefined);
+        token = fresh.accessToken;
+        currentCfg = await saveIntegrationConfig(user.uid, currentCfg, {
+          googleConnected: true,
+          googleEmail: fresh.email,
+          googleAccessToken: fresh.accessToken,
+          googleTokenExpiresAt: fresh.expiresAt,
+        });
+        setConfig(currentCfg);
+        report = await syncRealGoogleCalendar(token, currentCfg.googleSelectedCalendarIds);
       } else {
-        toast.error("Failed to authenticate Google: " + err.message);
+        throw err;
       }
+    }
+
+    const updated = await saveIntegrationConfig(user.uid, currentCfg, {
+      googleConnected: true,
+      googleLastSyncAt: new Date().toISOString(),
+      googleCalendars: report.calendarsSynced,
+      googleSelectedCalendarIds:
+        currentCfg.googleSelectedCalendarIds?.length
+          ? currentCfg.googleSelectedCalendarIds
+          : report.calendarsSynced.map((c) => c.id),
+    });
+    setConfig(updated);
+    await invalidateAllData();
+
+    return {
+      events: report.events,
+      updatedEvents: report.updatedEvents,
+      tasks: report.tasks,
+      calendarsCount: report.calendarsSynced.length,
+    };
+  }
+
+  async function connectOrSyncGoogle(forcePrompt = false) {
+    setSyncingGoogle(true);
+    try {
+      const res = await syncGoogleWithAutoRefresh(forcePrompt);
+      toast.success(
+        `Google Calendar synced (${res.calendarsCount} calendar${res.calendarsCount === 1 ? "" : "s"}): ${res.events} new events, ${res.updatedEvents} updated, ${res.tasks} reading/deadline tasks.`
+      );
+    } catch (err: any) {
+      if (err?.code === "auth/popup-closed-by-user") {
+        toast.info("Google authorization popup was closed.");
+      } else {
+        toast.error("Google Calendar sync failed: " + (err?.message || "Unknown error"));
+      }
+    } finally {
+      setSyncingGoogle(false);
     }
   }
 
   async function disconnectGoogle() {
-    await saveConfig({
+    const user = auth.currentUser;
+    if (!user) return;
+    const updated = await saveIntegrationConfig(user.uid, config, {
       googleConnected: false,
       googleEmail: "",
       googleAccessToken: "",
+      googleTokenExpiresAt: 0,
     });
+    setConfig(updated);
     toast.info("Google Calendar disconnected.");
+  }
+
+  async function runSlackSync(token: string) {
+    const user = auth.currentUser;
+    if (!user) return null;
+
+    setSyncingSlack(true);
+    try {
+      const res = await syncRealSlack(token);
+      const updated = await saveIntegrationConfig(user.uid, config, {
+        slackBotToken: token,
+        slackConnected: true,
+        slackLastSyncAt: new Date().toISOString(),
+        slackChannelsTotal: res.channelsTotal,
+        slackChannelsReadable: res.channelsReadable,
+        slackUnjoinedChannels: res.unjoinedChannels,
+      });
+      setConfig(updated);
+      await invalidateAllData();
+      return res;
+    } finally {
+      setSyncingSlack(false);
+    }
   }
 
   async function handleSaveSlack(e: React.FormEvent) {
     e.preventDefault();
-    const token = slackBotTokenInput.trim();
+    const token = slackTokenInput.trim();
     if (!token) {
-      toast.error("Please enter your Slack Bot User OAuth Token.");
+      toast.error("Please enter your Slack Bot or User OAuth Token.");
       return;
     }
 
-    if (!token.startsWith("xoxb-")) {
-      toast.error("Invalid token. Slack Bot User tokens start with 'xoxb-'. You can find it in your Slack App under OAuth & Permissions.");
+    if (!token.startsWith("xoxb-") && !token.startsWith("xoxp-")) {
+      toast.error("Invalid token. Slack tokens start with 'xoxb-' (Bot) or 'xoxp-' (User).");
       return;
     }
-
-    await saveConfig({
-      slackBotToken: token,
-      slackConnected: true,
-    });
 
     setIsSlackModalOpen(false);
-    toast.loading("Importing Slack channels as Subjects & scanning messages...");
-
+    const toastId = toast.loading("Importing Slack channels as Subjects & reading messages...");
     try {
-      const res = await syncRealSlack(token);
-      toast.dismiss();
-      toast.success(`Done! Imported ${res.subjects} courses as Subjects and ${res.tasks} assignments/readings directly from Slack.`);
+      const res = await runSlackSync(token);
+      toast.dismiss(toastId);
+      if (res) {
+        toast.success(
+          `Slack synced: ${res.subjects} new Subjects (${res.channelsTotal} total channels), ${res.tasks} assignments/readings extracted.`
+        );
+      }
     } catch (err: any) {
-      toast.dismiss();
-      toast.error("Slack sync error: " + err.message);
+      toast.dismiss(toastId);
+      toast.error("Slack sync error: " + (err?.message || "Failed"));
     }
   }
 
   async function disconnectSlack() {
-    await saveConfig({
+    const user = auth.currentUser;
+    if (!user) return;
+    const updated = await saveIntegrationConfig(user.uid, config, {
       slackConnected: false,
       slackBotToken: "",
+      slackChannelsTotal: 0,
+      slackChannelsReadable: 0,
+      slackUnjoinedChannels: [],
     });
-    setSlackBotTokenInput("");
+    setConfig(updated);
+    setSlackTokenInput("");
     toast.info("Slack disconnected.");
   }
 
-  // One-click live sync from real Google Calendar & real Slack
   async function handleSyncAll() {
     setSyncingAll(true);
     setLastSyncResult(null);
 
-    let summaryParts: string[] = [];
+    const summaryParts: string[] = [];
 
-    // 1. Sync real Slack channels into Subjects and Tasks
     if (config.slackConnected && config.slackBotToken) {
       try {
-        const sRes = await syncRealSlack(config.slackBotToken);
-        summaryParts.push(`${sRes.subjects} courses as Subjects`);
-        if (sRes.tasks > 0) {
-          summaryParts.push(`${sRes.tasks} tasks from Slack`);
+        const sRes = await runSlackSync(config.slackBotToken);
+        if (sRes) {
+          summaryParts.push(`${sRes.subjects} new Slack subjects (${sRes.channelsTotal} active channels)`);
+          if (sRes.tasks > 0) summaryParts.push(`${sRes.tasks} Slack tasks`);
         }
       } catch (e: any) {
         toast.error("Slack sync: " + e.message);
       }
-    } else {
-      toast.info("Slack is not connected yet. Add your Slack Bot Token to read channels.");
     }
 
-    // 2. Sync real Google Calendar into Schedule and Dashboard
     if (config.googleConnected) {
-      if (config.googleAccessToken) {
-        try {
-          const gRes = await syncRealGoogleCalendar(config.googleAccessToken);
-          summaryParts.push(`${gRes.events} classes & events from Google Calendar`);
-          if (gRes.tasks > 0) {
-            summaryParts.push(`${gRes.tasks} readings/tasks`);
-          }
-        } catch (e: any) {
-          toast.error("Google Calendar sync: " + e.message);
-        }
-      } else {
-        toast.info("Click 'Connect Google Calendar' again to refresh your calendar token.");
+      try {
+        const gRes = await syncGoogleWithAutoRefresh(false);
+        summaryParts.push(`${gRes.events} new calendar events (${gRes.updatedEvents} linked)`);
+        if (gRes.tasks > 0) summaryParts.push(`${gRes.tasks} reading/exam tasks`);
+      } catch (e: any) {
+        toast.error("Google Calendar sync: " + e.message);
       }
-    } else {
-      toast.info("Google Calendar is not connected yet.");
+    }
+
+    try {
+      const relinked = await relinkCalendarEventsToSubjects();
+      if (relinked > 0) summaryParts.push(`${relinked} calendar classes linked to Slack subjects`);
+      await invalidateAllData();
+    } catch (e) {
+      console.warn("Relink skipped:", e);
     }
 
     setSyncingAll(false);
 
     if (summaryParts.length > 0) {
-      const summary = `Live sync complete: Imported ${summaryParts.join(", ")}!`;
+      const summary = `Sync complete: ${summaryParts.join(", ")}.`;
       setLastSyncResult(summary);
       toast.success(summary);
+    } else if (!config.slackConnected && !config.googleConnected) {
+      toast.info("Connect Google Calendar or Slack first.");
+    }
+  }
+
+  async function handleRelink() {
+    const count = await relinkCalendarEventsToSubjects();
+    await invalidateAllData();
+    toast.success(
+      count > 0
+        ? `Linked ${count} calendar events to matching Slack subjects!`
+        : "All matching calendar events are already linked to your Slack subjects."
+    );
+  }
+
+  async function handleClearAndResyncCalendar() {
+    if (!config.googleConnected) return;
+    setSyncingGoogle(true);
+    try {
+      const removed = await clearSyncedCalendarEvents();
+      const res = await syncGoogleWithAutoRefresh(false);
+      toast.success(`Refreshed calendar: cleared ${removed} old entries and imported ${res.events} fresh events.`);
+    } catch (err: any) {
+      toast.error("Refresh failed: " + (err?.message || "Error"));
+    } finally {
+      setSyncingGoogle(false);
     }
   }
 
@@ -264,47 +302,82 @@ function Integrations() {
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-3xl font-extrabold">Integrations & Automations</h1>
-          <p className="mt-1 text-sm text-muted-foreground">Direct sync connecting your real Slack channels (as Subjects) and Google Calendar events (as Schedule &amp; Tasks).</p>
+          <p className="mt-1 text-sm text-muted-foreground">
+            Direct sync connecting your Slack channels (as Subjects) and Google Calendar events (as Schedule &amp; Tasks).
+          </p>
         </div>
 
-        <Button 
-          variant="cta" 
-          onClick={handleSyncAll} 
+        <Button
+          variant="cta"
+          onClick={handleSyncAll}
           disabled={syncingAll}
-          className="shadow-md flex items-center gap-2"
+          className="flex items-center gap-2 shadow-md"
         >
-          {syncingAll ? (
-            <RefreshCw className="h-4 w-4 animate-spin" />
-          ) : (
-            <Zap className="h-4 w-4" />
-          )}
-          {syncingAll ? "Syncing Real Data..." : "⚡ Sync All Real Slack & Calendar Data"}
+          {syncingAll ? <RefreshCw className="h-4 w-4 animate-spin" /> : <Zap className="h-4 w-4" />}
+          {syncingAll ? "Syncing Everything..." : "Sync All Slack & Calendar Data"}
         </Button>
       </div>
 
       {lastSyncResult && (
-        <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-800 flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-800">
           <div className="flex items-center gap-2">
-            <CheckCircle2 className="h-5 w-5 text-emerald-600 shrink-0" />
+            <CheckCircle2 className="h-5 w-5 shrink-0 text-emerald-600" />
             <span>{lastSyncResult}</span>
           </div>
-          <Button variant="outline" size="sm" asChild className="bg-white text-xs">
-            <a href="/app">Go to Dashboard →</a>
-          </Button>
+          <div className="flex gap-2">
+            <Button variant="outline" size="sm" asChild className="bg-white text-xs">
+              <Link to="/app/calendar">View Schedule →</Link>
+            </Button>
+            <Button variant="outline" size="sm" asChild className="bg-white text-xs">
+              <Link to="/app">Dashboard →</Link>
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {/* Slack channel permission notice if bot isn't in channels */}
+      {config.slackConnected && config.slackUnjoinedChannels && config.slackUnjoinedChannels.length > 0 && (
+        <div className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-xs text-amber-900 space-y-1.5">
+          <div className="flex items-center gap-2 font-bold text-sm">
+            <AlertTriangle className="h-4 w-4 text-amber-600" />
+            Slack Bot imported {config.slackChannelsTotal} channels as Subjects, but could not read messages inside {config.slackUnjoinedChannels.length} channels
+          </div>
+          <p>
+            Slack returned <code className="rounded bg-amber-100 px-1 py-0.5">not_in_channel</code> for{" "}
+            {config.slackUnjoinedChannels.slice(0, 5).join(", ")}
+            {config.slackUnjoinedChannels.length > 5 ? ` +${config.slackUnjoinedChannels.length - 5} more` : ""}.
+          </p>
+          <p className="font-medium">
+            To extract pre-reads &amp; assignments from messages automatically: either invite <strong>@Academic OS</strong> to your course channels, OR add the <code className="rounded bg-amber-100 px-1 py-0.5">channels:join</code> scope in Slack App Settings → OAuth &amp; Permissions and reinstall, OR use a User OAuth Token (<code className="rounded bg-amber-100 px-1 py-0.5">xoxp-</code>).
+          </p>
         </div>
       )}
 
       {/* Info Card */}
       <div className="rounded-xl border bg-surface p-6 shadow-sm">
-        <h2 className="text-lg font-bold">Cross-Platform Sync Rules</h2>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h2 className="text-lg font-bold">Cross-Platform Sync Rules</h2>
+          <Button variant="outline" size="sm" onClick={handleRelink} className="text-xs">
+            <Link2 className="h-3.5 w-3.5 mr-1.5" /> Re-link Calendar ↔ Slack Subjects
+          </Button>
+        </div>
         <ul className="mt-3 space-y-2 text-sm text-muted-foreground">
           <li className="flex items-start gap-2">
-            <Check className="h-4 w-4 text-primary shrink-0 mt-0.5" />
-            <span><strong>Slack Channels → Subjects:</strong> Channels like <code className="text-xs bg-muted px-1.5 py-0.5 rounded font-mono">consumer-behavior</code> and <code className="text-xs bg-muted px-1.5 py-0.5 rounded font-mono">business-finance</code> are automatically imported as formatted academic Subjects.</span>
+            <Check className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
+            <span>
+              <strong>Slack Channels → Subjects:</strong> Channels like{" "}
+              <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">consumer-behavior</code> and{" "}
+              <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">business-finance</code> are imported as Subjects and linked by channel name.
+            </span>
           </li>
           <li className="flex items-start gap-2">
-            <Check className="h-4 w-4 text-primary shrink-0 mt-0.5" />
-            <span><strong>Google Calendar → Schedule &amp; Readings:</strong> Classes like <code className="text-xs bg-muted px-1.5 py-0.5 rounded font-mono">Consumer Behavior</code> and <code className="text-xs bg-muted px-1.5 py-0.5 rounded font-mono">Design Thinking</code> appear in your timetable, and events like <code className="text-xs bg-muted px-1.5 py-0.5 rounded font-mono">Book Reading</code> automatically become items in your Readings &amp; Priorities!</span>
+            <Check className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
+            <span>
+              <strong>All Google Calendars → Schedule &amp; Readings:</strong> Pulls events from your primary and shared calendars (e.g.{" "}
+              <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">Consumer Behavior</code>,{" "}
+              <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">Design Thinking</code>,{" "}
+              <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">Book Reading</code>), links them to matching Slack Subjects, and creates Reading tasks automatically.
+            </span>
           </li>
         </ul>
       </div>
@@ -325,46 +398,51 @@ function Integrations() {
             </div>
             <h3 className="mt-4 text-lg font-bold">Google Calendar</h3>
             <p className="mt-2 text-sm text-muted-foreground">
-              Directly queries your primary Google Calendar (Book Reading, Consumer Behavior, Design Thinking, etc.).
+              Queries all your active Google Calendars (primary &amp; shared) and attaches classes to your Academic OS timetable.
             </p>
             {config.googleConnected && (
-              <p className="mt-3 text-xs text-muted-foreground font-medium">
-                Active: <span className="text-foreground">{config.googleEmail || "Connected"}</span>
-              </p>
+              <div className="mt-3 space-y-1 text-xs text-muted-foreground">
+                <p className="font-medium">
+                  Account: <span className="text-foreground">{config.googleEmail || "Active"}</span>
+                </p>
+                {config.googleLastSyncAt && (
+                  <p>
+                    Last synced: {new Date(config.googleLastSyncAt).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}
+                  </p>
+                )}
+              </div>
             )}
           </div>
-          <div className="mt-6 flex gap-2">
+          <div className="mt-6 space-y-2">
             {config.googleConnected ? (
               <>
-                <Button 
-                  variant="cta" 
-                  size="sm" 
-                  className="flex-1 text-xs" 
-                  onClick={async () => {
-                    if (config.googleAccessToken) {
-                      toast.loading("Fetching Google Calendar events...");
-                      try {
-                        const r = await syncRealGoogleCalendar(config.googleAccessToken);
-                        toast.dismiss();
-                        toast.success(`Imported ${r.events} schedule events & ${r.tasks} reading tasks!`);
-                      } catch (err: any) {
-                        toast.dismiss();
-                        toast.error("Fetch error: " + err.message);
-                      }
-                    } else {
-                      connectGoogle();
-                    }
-                  }}
-                >
-                  Sync Events Now
-                </Button>
-                <Button variant="outline" size="sm" className="text-xs text-red-600 hover:text-red-700" onClick={disconnectGoogle}>
-                  Disconnect
-                </Button>
+                <div className="flex gap-2">
+                  <Button
+                    variant="cta"
+                    size="sm"
+                    className="flex-1 text-xs"
+                    disabled={syncingGoogle}
+                    onClick={() => connectOrSyncGoogle(false)}
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 mr-1.5 ${syncingGoogle ? "animate-spin" : ""}`} />
+                    {syncingGoogle ? "Syncing..." : "Sync Events Now"}
+                  </Button>
+                  <Button variant="outline" size="sm" className="text-xs" onClick={() => connectOrSyncGoogle(true)} disabled={syncingGoogle}>
+                    Switch Account
+                  </Button>
+                </div>
+                <div className="flex justify-between pt-1">
+                  <Button variant="ghost" size="sm" className="h-7 px-2 text-[11px] text-muted-foreground" onClick={handleClearAndResyncCalendar} disabled={syncingGoogle}>
+                    <Trash2 className="h-3 w-3 mr-1" /> Clear &amp; Re-sync
+                  </Button>
+                  <Button variant="ghost" size="sm" className="h-7 px-2 text-[11px] text-red-600 hover:text-red-700" onClick={disconnectGoogle}>
+                    Disconnect
+                  </Button>
+                </div>
               </>
             ) : (
-              <Button variant="cta" size="sm" className="w-full text-xs" onClick={connectGoogle}>
-                Connect Google Calendar
+              <Button variant="cta" size="sm" className="w-full text-xs" onClick={() => connectOrSyncGoogle(true)} disabled={syncingGoogle}>
+                {syncingGoogle ? "Connecting..." : "Connect Google Calendar"}
               </Button>
             )}
           </div>
@@ -385,36 +463,47 @@ function Integrations() {
             </div>
             <h3 className="mt-4 text-lg font-bold">Slack Workspace</h3>
             <p className="mt-2 text-sm text-muted-foreground">
-              Fetches course channels from your real Crucible workspace and links them as Subjects.
+              Fetches course channels from your Slack workspace as Subjects and reads messages for pre-reads &amp; deadlines.
             </p>
             {config.slackConnected && (
-              <p className="mt-3 text-xs text-muted-foreground font-medium">
-                Status: <span className="text-foreground font-semibold text-emerald-600">Bot Connected</span>
-              </p>
+              <div className="mt-3 space-y-1 text-xs text-muted-foreground">
+                <p className="font-medium">
+                  Status: <span className="font-semibold text-emerald-600">Connected</span>
+                  {config.slackChannelsTotal ? ` · ${config.slackChannelsTotal} channels` : ""}
+                </p>
+                {config.slackLastSyncAt && (
+                  <p>
+                    Last synced: {new Date(config.slackLastSyncAt).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}
+                  </p>
+                )}
+              </div>
             )}
           </div>
           <div className="mt-6 flex gap-2">
             {config.slackConnected ? (
               <>
-                <Button 
-                  variant="cta" 
-                  size="sm" 
-                  className="flex-1 text-xs" 
+                <Button
+                  variant="cta"
+                  size="sm"
+                  className="flex-1 text-xs"
+                  disabled={syncingSlack}
                   onClick={async () => {
-                    if (config.slackBotToken) {
-                      toast.loading("Fetching real channels from Slack...");
-                      try {
-                        const r = await syncRealSlack(config.slackBotToken);
-                        toast.dismiss();
-                        toast.success(`Imported ${r.subjects} channels as Subjects & ${r.tasks} tasks!`);
-                      } catch (err: any) {
-                        toast.dismiss();
-                        toast.error("Fetch error: " + err.message);
+                    if (!config.slackBotToken) return;
+                    const tid = toast.loading("Syncing Slack channels & messages...");
+                    try {
+                      const r = await runSlackSync(config.slackBotToken);
+                      toast.dismiss(tid);
+                      if (r) {
+                        toast.success(`Synced ${r.channelsTotal} channels (${r.subjects} new Subjects) & ${r.tasks} tasks!`);
                       }
+                    } catch (err: any) {
+                      toast.dismiss(tid);
+                      toast.error("Fetch error: " + err.message);
                     }
                   }}
                 >
-                  Sync Slack Channels
+                  <RefreshCw className={`h-3.5 w-3.5 mr-1.5 ${syncingSlack ? "animate-spin" : ""}`} />
+                  {syncingSlack ? "Syncing..." : "Sync Slack Channels"}
                 </Button>
                 <Button variant="outline" size="sm" className="text-xs" onClick={() => setIsSlackModalOpen(true)}>
                   Change Token
@@ -425,14 +514,14 @@ function Integrations() {
               </>
             ) : (
               <Button variant="cta" size="sm" className="w-full text-xs" onClick={() => setIsSlackModalOpen(true)}>
-                Connect Slack with Bot Token
+                Connect Slack with OAuth Token
               </Button>
             )}
           </div>
         </div>
       </div>
 
-      {/* Slack Bot Token Modal */}
+      {/* Slack Token Modal */}
       <Dialog open={isSlackModalOpen} onOpenChange={setIsSlackModalOpen}>
         <DialogContent>
           <DialogHeader>
@@ -440,15 +529,16 @@ function Integrations() {
           </DialogHeader>
           <form onSubmit={handleSaveSlack} className="space-y-4">
             <div className="space-y-1.5">
-              <Label>Slack Bot User OAuth Token</Label>
-              <Input 
-                placeholder="xoxb-your-token-here..." 
-                value={slackBotTokenInput}
-                onChange={(e) => setSlackBotTokenInput(e.target.value)}
+              <Label>Slack OAuth Token (Bot xoxb- or User xoxp-)</Label>
+              <Input
+                placeholder="xoxb-... or xoxp-..."
+                value={slackTokenInput}
+                onChange={(e) => setSlackTokenInput(e.target.value)}
                 required
               />
-              <p className="text-[12px] text-muted-foreground mt-1">
-                Your Bot User OAuth Token starts with <code className="text-xs bg-muted px-1 rounded">xoxb-</code>.
+              <p className="mt-1 text-[12px] text-muted-foreground">
+                Bot tokens (<code className="rounded bg-muted px-1 text-xs">xoxb-</code>) need{" "}
+                <code className="rounded bg-muted px-1 text-xs">channels:join</code> or channel invites to read message history. User tokens (<code className="rounded bg-muted px-1 text-xs">xoxp-</code>) can read all channels you belong to automatically.
               </p>
             </div>
             <Button type="submit" variant="cta" className="w-full">

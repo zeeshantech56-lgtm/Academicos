@@ -1,11 +1,20 @@
 import { auth, db } from "@/lib/firebase";
-import { collection, getDocs, query, where, addDoc } from "firebase/firestore";
+import { collection, getDocs, query, where, addDoc, updateDoc, doc, deleteDoc } from "firebase/firestore";
+import type { GoogleCalendarListItem } from "@/lib/integrationsConfig";
 
-export interface SyncResult {
-  subjectsCreated: number;
-  tasksCreated: number;
-  eventsCreated: number;
-  details: string[];
+export interface SlackSyncReport {
+  subjects: number;
+  tasks: number;
+  channelsTotal: number;
+  channelsReadable: number;
+  unjoinedChannels: string[];
+}
+
+export interface CalendarSyncReport {
+  events: number;
+  updatedEvents: number;
+  tasks: number;
+  calendarsSynced: GoogleCalendarListItem[];
 }
 
 // Channels to exclude from academic subjects (noise / administrative)
@@ -17,22 +26,78 @@ const NON_SUBJECT_CHANNELS = new Set([
   "daadi-maa-ke-nuske",
   "library-ledger",
   "all-crucible",
+  "general",
+  "random",
   "pg",
+]);
+
+const STOP_WORDS = new Set([
+  "the", "and", "for", "with", "into", "intro", "introduction", "to", "of",
+  "in", "at", "on", "basics", "foundation", "foundations", "management",
+  "reading", "book", "hour", "neo", "lunch", "break", "demo", "day", "session",
 ]);
 
 // Map Slack channel name to clean academic Subject Name & Code
 export function cleanSubjectName(channelName: string): { name: string; code: string } {
   const words = channelName.split(/[-_]/).filter(Boolean);
   const formatted = words
-    .map(w => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
     .join(" ");
 
-  const code = words
-    .map(w => w.charAt(0).toUpperCase())
-    .join("")
-    .slice(0, 4) + "-101";
+  const code =
+    words
+      .map((w) => w.charAt(0).toUpperCase())
+      .join("")
+      .slice(0, 4) + "-101";
 
   return { name: formatted, code };
+}
+
+/**
+ * Matches a calendar event or message text to the best academic Subject.
+ * Uses exact phrase matching first, then weighted meaningful token overlap.
+ */
+export function matchSubjectForText(
+  text: string,
+  subjects: { id: string; name: string; slack_channel_name?: string | null }[]
+): string | null {
+  const lower = text.toLowerCase().replace(/[^a-z0-9\s]/g, " ");
+  const textWords = new Set(lower.split(/\s+/).filter((w) => w.length >= 3 && !STOP_WORDS.has(w)));
+
+  let bestId: string | null = null;
+  let bestScore = 0;
+
+  for (const s of subjects) {
+    const subjLower = s.name.toLowerCase();
+    const chanLower = (s.slack_channel_name || "").replace(/[-_]/g, " ").toLowerCase();
+
+    if (lower.includes(subjLower) || (chanLower && lower.includes(chanLower))) {
+      return s.id;
+    }
+
+    const subjTokens = subjLower
+      .split(/\s+/)
+      .filter((w) => w.length >= 3 && !STOP_WORDS.has(w));
+
+    if (subjTokens.length === 0) continue;
+
+    let matches = 0;
+    for (const token of subjTokens) {
+      if (textWords.has(token)) {
+        matches++;
+      }
+    }
+
+    if (matches > 0) {
+      const score = matches / subjTokens.length + matches * 0.1;
+      if (score > bestScore) {
+        bestScore = score;
+        bestId = s.id;
+      }
+    }
+  }
+
+  return bestId;
 }
 
 // AI parser for academic keywords in Slack messages
@@ -44,18 +109,38 @@ export function parseAcademicMessage(text: string): {
   priority: "high" | "medium" | "low";
 } {
   const lower = text.toLowerCase();
-  
+
   let kind: "assignment" | "pre_read" | "post_read" | "announcement" = "assignment";
-  if (lower.includes("pre-read") || lower.includes("pre read") || lower.includes("reading for class") || lower.includes("before class") || lower.includes("read chapter")) {
+  if (
+    lower.includes("pre-read") ||
+    lower.includes("pre read") ||
+    lower.includes("preread") ||
+    lower.includes("reading for class") ||
+    lower.includes("before class") ||
+    lower.includes("read chapter")
+  ) {
     kind = "pre_read";
-  } else if (lower.includes("post-read") || lower.includes("post read") || lower.includes("recap") || lower.includes("supplementary")) {
+  } else if (
+    lower.includes("post-read") ||
+    lower.includes("post read") ||
+    lower.includes("postread") ||
+    lower.includes("recap") ||
+    lower.includes("supplementary")
+  ) {
     kind = "post_read";
   } else if (lower.includes("announcement") || lower.includes("note:") || lower.includes("fyi")) {
     kind = "announcement";
   }
 
   let priority: "high" | "medium" | "low" = "medium";
-  if (lower.includes("urgent") || lower.includes("exam") || lower.includes("graded") || lower.includes("final submission") || lower.includes("asap") || lower.includes("deadline")) {
+  if (
+    lower.includes("urgent") ||
+    lower.includes("exam") ||
+    lower.includes("graded") ||
+    lower.includes("final submission") ||
+    lower.includes("asap") ||
+    lower.includes("deadline")
+  ) {
     priority = "high";
   } else if (lower.includes("optional") || lower.includes("extra") || lower.includes("fyi")) {
     priority = "low";
@@ -79,7 +164,10 @@ export function parseAcademicMessage(text: string): {
     due_at = d.toISOString();
   }
 
-  const lines = text.split("\n").map(l => l.trim()).filter(Boolean);
+  const lines = text
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
   let title = lines[0] || text.substring(0, 70);
   if (title.length > 80) {
     title = title.substring(0, 77) + "...";
@@ -103,7 +191,9 @@ async function callSlackApi(endpoint: string, token: string, params: Record<stri
   });
   if (!res.ok) {
     const url = new URL(`https://slack.com/api/${endpoint}`);
-    Object.entries(params).forEach(([k, v]) => url.searchParams.append(k, String(v)));
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== "") url.searchParams.append(k, String(v));
+    });
     const direct = await fetch(url.toString(), {
       headers: { Authorization: `Bearer ${token}` },
     });
@@ -112,48 +202,96 @@ async function callSlackApi(endpoint: string, token: string, params: Record<stri
   return await res.json();
 }
 
-// 1. REAL SLACK SYNC:
-// - Imports Slack Channels as Academic Subjects (skipping non-academic ones)
-// - Attempts to auto-join public channels and read messages for pre-reads & assignments
-export async function syncRealSlack(botToken: string): Promise<{ subjects: number; tasks: number }> {
+// Re-link any unlinked calendar events and tasks to matching Slack subjects
+export async function relinkCalendarEventsToSubjects(): Promise<number> {
   const user = auth.currentUser;
-  if (!user) throw new Error("Please log in first");
-  if (!botToken || !botToken.startsWith("xoxb-")) {
-    throw new Error("Invalid Slack Bot Token. Must start with 'xoxb-'.");
-  }
+  if (!user) return 0;
 
-  // Fetch all channels
-  const listData = await callSlackApi("conversations.list", botToken, {
-    types: "public_channel,private_channel",
+  const [subjSnap, eventSnap] = await Promise.all([
+    getDocs(query(collection(db, "subjects"), where("user_id", "==", user.uid))),
+    getDocs(query(collection(db, "calendar_events"), where("user_id", "==", user.uid))),
+  ]);
+
+  const subjects = subjSnap.docs.map((d) => {
+    const data = d.data();
+    return {
+      id: d.id,
+      name: (data["name"] as string) || "",
+      slack_channel_name: (data["slack_channel_name"] as string) || null,
+    };
   });
 
-  if (!listData.ok) {
-    throw new Error(`Slack API error: ${listData.error || "Unable to list channels"}`);
+  let relinked = 0;
+  for (const evDoc of eventSnap.docs) {
+    const data = evDoc.data();
+    const matched = matchSubjectForText(`${data["title"] || ""} ${data["description"] || ""}`, subjects);
+    if (matched && matched !== data["subject_id"]) {
+      await updateDoc(doc(db, "calendar_events", evDoc.id), { subject_id: matched });
+      relinked++;
+    }
+  }
+  return relinked;
+}
+
+// 1. REAL SLACK SYNC (supports xoxb- Bot tokens & xoxp- User tokens, with pagination & diagnostics)
+export async function syncRealSlack(token: string): Promise<SlackSyncReport> {
+  const user = auth.currentUser;
+  if (!user) throw new Error("Please log in first");
+  if (!token || (!token.startsWith("xoxb-") && !token.startsWith("xoxp-"))) {
+    throw new Error("Invalid Slack Token. Must start with 'xoxb-' (Bot) or 'xoxp-' (User).");
+  }
+
+  const allChannels: any[] = [];
+  let cursor = "";
+  for (let page = 0; page < 5; page++) {
+    const listData = await callSlackApi("conversations.list", token, {
+      types: "public_channel,private_channel",
+      exclude_archived: "true",
+      limit: 200,
+      ...(cursor ? { cursor } : {}),
+    });
+
+    if (!listData.ok) {
+      throw new Error(`Slack API error: ${listData.error || "Unable to list channels"}`);
+    }
+
+    if (Array.isArray(listData.channels)) {
+      allChannels.push(...listData.channels);
+    }
+    cursor = listData.response_metadata?.next_cursor || "";
+    if (!cursor) break;
   }
 
   const existingSubjSnap = await getDocs(query(collection(db, "subjects"), where("user_id", "==", user.uid)));
-  const subjectMap = new Map<string, string>(); // name.toLowerCase() -> id
-  existingSubjSnap.docs.forEach(d => {
-    subjectMap.set(d.data().name.toLowerCase(), d.id);
+  const subjectMap = new Map<string, { id: string; slack_channel_name?: string | null }>();
+  existingSubjSnap.docs.forEach((d) => {
+    const data = d.data();
+    subjectMap.set(((data["name"] as string) || "").toLowerCase(), {
+      id: d.id,
+      slack_channel_name: (data["slack_channel_name"] as string) || null,
+    });
   });
 
   const existingTaskSnap = await getDocs(query(collection(db, "tasks"), where("user_id", "==", user.uid)));
-  const existingTasks = new Set(existingTaskSnap.docs.map(d => d.data().title));
+  const existingTasks = new Set(existingTaskSnap.docs.map((d) => d.data()["title"] as string));
 
   const colors = ["blue", "red", "lavender", "periwinkle", "navy"];
   let colorIndex = existingSubjSnap.size;
 
   let createdSubjects = 0;
   let createdTasks = 0;
+  let channelsReadable = 0;
+  const unjoinedChannels: string[] = [];
 
-  for (const ch of (listData.channels || [])) {
-    if (ch.is_archived) continue;
-    if (NON_SUBJECT_CHANNELS.has(ch.name.toLowerCase())) continue;
+  const academicChannels = allChannels.filter(
+    (ch) => !ch.is_archived && !NON_SUBJECT_CHANNELS.has(ch.name.toLowerCase())
+  );
 
+  for (const ch of academicChannels) {
     const { name: subjectName, code: subjectCode } = cleanSubjectName(ch.name);
-    let subjectId = subjectMap.get(subjectName.toLowerCase());
+    const existing = subjectMap.get(subjectName.toLowerCase());
+    let subjectId = existing?.id;
 
-    // 1. Create subject if not exists
     if (!subjectId) {
       const docRef = await addDoc(collection(db, "subjects"), {
         user_id: user.uid,
@@ -161,35 +299,61 @@ export async function syncRealSlack(botToken: string): Promise<{ subjects: numbe
         code: subjectCode,
         faculty: null,
         color: colors[colorIndex % colors.length],
+        slack_channel_id: ch.id,
+        slack_channel_name: ch.name,
         created_at: new Date().toISOString(),
       });
       subjectId = docRef.id;
-      subjectMap.set(subjectName.toLowerCase(), subjectId);
+      subjectMap.set(subjectName.toLowerCase(), { id: subjectId, slack_channel_name: ch.name });
       createdSubjects++;
       colorIndex++;
+    } else if (!existing?.slack_channel_name) {
+      await updateDoc(doc(db, "subjects", subjectId), {
+        slack_channel_id: ch.id,
+        slack_channel_name: ch.name,
+      });
     }
 
-    // 2. Try to read messages from the channel
     try {
-      // First attempt to join channel if bot is not a member
-      if (!ch.is_member) {
-        await callSlackApi("conversations.join", botToken, { channel: ch.id }).catch(() => {});
+      if (token.startsWith("xoxb-") && !ch.is_member && !ch.is_private) {
+        await callSlackApi("conversations.join", token, { channel: ch.id }).catch(() => {});
       }
 
-      const histData = await callSlackApi("conversations.history", botToken, {
+      const histData = await callSlackApi("conversations.history", token, {
         channel: ch.id,
-        limit: 25,
+        limit: 30,
       });
 
-      if (histData.ok && Array.isArray(histData.messages)) {
+      if (!histData.ok) {
+        if (histData.error === "not_in_channel" || histData.error === "missing_scope") {
+          unjoinedChannels.push(`#${ch.name}`);
+        }
+        continue;
+      }
+
+      channelsReadable++;
+      if (Array.isArray(histData.messages)) {
         for (const msg of histData.messages) {
           if (!msg.text || msg.subtype) continue;
 
           const lower = msg.text.toLowerCase();
-          const isAcademic = lower.includes("read") || lower.includes("assignment") || lower.includes("submission") || 
-                             lower.includes("due") || lower.includes("homework") || lower.includes("exam") || 
-                             lower.includes("case") || lower.includes("problem set") || lower.includes("project") ||
-                             lower.includes("presentation") || lower.includes("quiz");
+          const isAcademic =
+            lower.includes("read") ||
+            lower.includes("pre-read") ||
+            lower.includes("post-read") ||
+            lower.includes("assignment") ||
+            lower.includes("submission") ||
+            lower.includes("submit") ||
+            lower.includes("due") ||
+            lower.includes("homework") ||
+            lower.includes("exam") ||
+            lower.includes("case") ||
+            lower.includes("problem set") ||
+            lower.includes("project") ||
+            lower.includes("presentation") ||
+            lower.includes("quiz") ||
+            lower.includes("deck") ||
+            lower.includes("syllabus");
 
           if (!isAcademic) continue;
 
@@ -217,115 +381,256 @@ export async function syncRealSlack(botToken: string): Promise<{ subjects: numbe
     }
   }
 
-  return { subjects: createdSubjects, tasks: createdTasks };
+  // Re-link any calendar events to newly imported Slack subjects
+  await relinkCalendarEventsToSubjects();
+
+  return {
+    subjects: createdSubjects,
+    tasks: createdTasks,
+    channelsTotal: academicChannels.length,
+    channelsReadable,
+    unjoinedChannels,
+  };
 }
 
-// 2. REAL GOOGLE CALENDAR SYNC WITH AUTOMATIC SUBJECT LINKING & TASK CONVERSION
-export async function syncRealGoogleCalendar(accessToken: string): Promise<{ events: number; tasks: number }> {
-  const user = auth.currentUser;
-  if (!user) throw new Error("User not authenticated");
-  if (!accessToken) throw new Error("Google access token missing. Please click 'Connect Google Calendar' first.");
-
-  // Fetch both single events and expanded recurring classes for the upcoming 60 days
-  const timeMin = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-  const timeMax = new Date(Date.now() + 60 * 24 * 60 * 60 * 1000).toISOString();
-  
-  const url = `https://www.googleapis.com/calendar/v3/calendars/primary/events?timeMin=${encodeURIComponent(timeMin)}&timeMax=${encodeURIComponent(timeMax)}&singleEvents=true&orderBy=startTime&maxResults=100`;
-
-  const res = await fetch(url, {
+// Fetch the list of the user's Google Calendars (primary + secondary/shared calendars)
+export async function fetchGoogleCalendarList(accessToken: string): Promise<GoogleCalendarListItem[]> {
+  const res = await fetch("https://www.googleapis.com/calendar/v3/users/me/calendarList?minAccessRole=reader", {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
 
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err?.error?.message || `Google Calendar API error ${res.status}`);
+    const errObj = new Error(err?.error?.message || `Google Calendar API error ${res.status}`) as any;
+    errObj.status = res.status;
+    throw errObj;
   }
 
   const data = await res.json();
-  const items = data.items || [];
+  const items: any[] = data.items || [];
 
-  // Load existing subjects so we can link calendar events and tasks directly to the right subject
+  return items
+    .filter((c) => {
+      const id = (c.id || "").toLowerCase();
+      // Exclude system birthday/holiday noise by default unless primary
+      if (!c.primary && (id.includes("#contacts@group.v.calendar.google.com") || id.includes("#holiday@group.v.calendar.google.com"))) {
+        return false;
+      }
+      return true;
+    })
+    .map((c) => ({
+      id: c.id,
+      summary: c.summaryOverride || c.summary || "Calendar",
+      primary: Boolean(c.primary),
+      backgroundColor: c.backgroundColor,
+      accessRole: c.accessRole,
+    }));
+}
+
+// 2. REAL GOOGLE CALENDAR SYNC across ALL active calendars (primary + shared/secondary)
+export async function syncRealGoogleCalendar(
+  accessToken: string,
+  selectedCalendarIds?: string[]
+): Promise<CalendarSyncReport> {
+  const user = auth.currentUser;
+  if (!user) throw new Error("User not authenticated");
+  if (!accessToken) {
+    const e = new Error("Google access token missing. Please reconnect Google Calendar.") as any;
+    e.status = 401;
+    throw e;
+  }
+
+  // 1. Discover all user calendars (primary + secondary/shared)
+  let calendars = await fetchGoogleCalendarList(accessToken);
+  if (calendars.length === 0) {
+    calendars = [{ id: "primary", summary: "Primary Calendar", primary: true }];
+  }
+
+  const targetCalendars =
+    selectedCalendarIds && selectedCalendarIds.length > 0
+      ? calendars.filter((c) => selectedCalendarIds.includes(c.id))
+      : calendars;
+
+  const calendarsToSync = targetCalendars.length > 0 ? targetCalendars : calendars;
+
+  // Fetch past 14 days through next 90 days so full current week + upcoming semester are loaded
+  const timeMin = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString();
+  const timeMax = new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString();
+
+  // Load existing subjects so we can link calendar events and tasks directly to Slack subjects
   const existingSubjSnap = await getDocs(query(collection(db, "subjects"), where("user_id", "==", user.uid)));
-  const subjectsList = existingSubjSnap.docs.map(d => ({ id: d.id, name: d.data().name as string }));
+  const subjectsList = existingSubjSnap.docs.map((d) => {
+    const data = d.data();
+    return {
+      id: d.id,
+      name: (data["name"] as string) || "",
+      slack_channel_name: (data["slack_channel_name"] as string) || null,
+    };
+  });
 
-  // Existing calendar events in Firestore for deduplication
+  // Existing calendar events in Firestore for deduplication & linking updates
   const existingEventSnap = await getDocs(query(collection(db, "calendar_events"), where("user_id", "==", user.uid)));
-  const existingTitles = new Set(existingEventSnap.docs.map(d => `${d.data().title}_${d.data().start_at}`));
+  const existingByKey = new Map<string, { docId: string; data: any }>();
+  existingEventSnap.docs.forEach((d) => {
+    const data = d.data();
+    if (data["google_event_id"]) {
+      existingByKey.set(`gid:${data["google_event_id"]}`, { docId: d.id, data });
+    }
+    existingByKey.set(`ts:${data["title"]}_${data["start_at"]}`, { docId: d.id, data });
+  });
 
   // Existing tasks for deduplication
   const existingTaskSnap = await getDocs(query(collection(db, "tasks"), where("user_id", "==", user.uid)));
-  const existingTasks = new Set(existingTaskSnap.docs.map(d => d.data().title));
+  const existingTasks = new Set(existingTaskSnap.docs.map((d) => d.data()["title"] as string));
 
   let addedEvents = 0;
+  let updatedEvents = 0;
   let addedTasks = 0;
 
-  for (const item of items) {
-    const summary = item.summary?.trim() || "Scheduled Class";
-    const start = item.start?.dateTime || item.start?.date || new Date().toISOString();
-    const end = item.end?.dateTime || item.end?.date || start;
-    const location = item.location || item.hangoutLink || null;
-    const description = item.description || "";
+  for (const cal of calendarsToSync) {
+    let pageToken = "";
+    for (let page = 0; page < 4; page++) {
+      const url = `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(
+        cal.id
+      )}/events?timeMin=${encodeURIComponent(timeMin)}&timeMax=${encodeURIComponent(
+        timeMax
+      )}&singleEvents=true&orderBy=startTime&maxResults=250${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ""}`;
 
-    const dedupKey = `${summary}_${start}`;
-    if (existingTitles.has(dedupKey)) continue;
+      const res = await fetch(url, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
 
-    // Detect type based on summary
-    const lower = summary.toLowerCase();
-    let type: "class" | "exam" | "deadline" | "meeting" = "class";
-    if (lower.includes("exam") || lower.includes("quiz") || lower.includes("test") || lower.includes("midterm") || lower.includes("final")) {
-      type = "exam";
-    } else if (lower.includes("due") || lower.includes("submission") || lower.includes("deadline") || lower.includes("assignment")) {
-      type = "deadline";
-    } else if (lower.includes("meeting") || lower.includes("sync") || lower.includes("break") || lower.includes("lunch")) {
-      type = "meeting";
-    }
-
-    // Match calendar item with an existing Subject
-    let matchedSubjectId: string | null = null;
-    for (const s of subjectsList) {
-      const sLower = s.name.toLowerCase();
-      // Check if event title contains subject name or words (e.g. "Consumer Behavior", "Simulation - Data" -> "Intro To Data")
-      if (lower.includes(sLower) || sLower.split(" ").some(w => w.length > 3 && lower.includes(w))) {
-        matchedSubjectId = s.id;
+      if (!res.ok) {
+        if (res.status === 401) {
+          const errObj = new Error("Google Calendar session expired (401). Re-authenticating...") as any;
+          errObj.status = 401;
+          throw errObj;
+        }
+        console.warn(`Calendar ${cal.summary} returned ${res.status}`);
         break;
       }
-    }
 
-    // Save to Calendar Events collection
-    await addDoc(collection(db, "calendar_events"), {
-      user_id: user.uid,
-      subject_id: matchedSubjectId,
-      title: summary,
-      start_at: start,
-      end_at: end,
-      location,
-      type,
-    });
-    existingTitles.add(dedupKey);
-    addedEvents++;
+      const data = await res.json();
+      const items: any[] = data.items || [];
 
-    // If the calendar event represents a Reading, Assignment, or Exam, also auto-create a Task on the Dashboard!
-    const isBookReading = lower.includes("reading") || lower.includes("book reading") || lower.includes("pre-read");
-    const isSubmission = type === "deadline" || lower.includes("submission") || lower.includes("due");
-    const isExam = type === "exam";
+      for (const item of items) {
+        if (item.status === "cancelled") continue;
 
-    if ((isBookReading || isSubmission || isExam) && !existingTasks.has(summary)) {
-      await addDoc(collection(db, "tasks"), {
-        user_id: user.uid,
-        subject_id: matchedSubjectId,
-        title: summary,
-        notes: description || `Synced from Google Calendar (${new Date(start).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })})`,
-        kind: isBookReading ? "pre_read" : "assignment",
-        priority: isExam || isSubmission ? "high" : "medium",
-        status: "todo",
-        source: "Google Calendar",
-        due_at: start,
-        created_at: new Date().toISOString(),
-      });
-      existingTasks.add(summary);
-      addedTasks++;
+        const summary = item.summary?.trim() || "Scheduled Event";
+        const start = item.start?.dateTime || item.start?.date || new Date().toISOString();
+        const end = item.end?.dateTime || item.end?.date || start;
+        const location = item.location || item.hangoutLink || null;
+        const description = item.description || null;
+        const googleEventId = item.id ? `${cal.id}_${item.id}` : null;
+        const htmlLink = item.htmlLink || null;
+
+        const lower = summary.toLowerCase();
+        let type: "class" | "exam" | "deadline" | "meeting" = "class";
+        if (lower.includes("exam") || lower.includes("quiz") || lower.includes("test") || lower.includes("midterm") || lower.includes("final")) {
+          type = "exam";
+        } else if (lower.includes("due") || lower.includes("submission") || lower.includes("deadline") || lower.includes("assignment")) {
+          type = "deadline";
+        } else if (lower.includes("meeting") || lower.includes("sync") || lower.includes("break") || lower.includes("lunch")) {
+          type = "meeting";
+        }
+
+        const matchedSubjectId = matchSubjectForText(`${summary} ${description || ""}`, subjectsList);
+
+        const existingMatch =
+          (googleEventId ? existingByKey.get(`gid:${googleEventId}`) : undefined) ||
+          existingByKey.get(`ts:${summary}_${start}`);
+
+        if (existingMatch) {
+          // Update metadata or subject link if missing/changed
+          const cur = existingMatch.data;
+          if (
+            (!cur.subject_id && matchedSubjectId) ||
+            !cur.calendar_name ||
+            cur.end_at !== end ||
+            cur.location !== location
+          ) {
+            await updateDoc(doc(db, "calendar_events", existingMatch.docId), {
+              subject_id: cur.subject_id || matchedSubjectId,
+              calendar_id: cal.id,
+              calendar_name: cal.summary,
+              google_event_id: googleEventId,
+              end_at: end,
+              location,
+              description,
+              html_link: htmlLink,
+            });
+            updatedEvents++;
+          }
+        } else {
+          await addDoc(collection(db, "calendar_events"), {
+            user_id: user.uid,
+            subject_id: matchedSubjectId,
+            title: summary,
+            start_at: start,
+            end_at: end,
+            location,
+            description,
+            html_link: htmlLink,
+            google_event_id: googleEventId,
+            calendar_id: cal.id,
+            calendar_name: cal.summary,
+            type,
+          });
+          if (googleEventId) existingByKey.set(`gid:${googleEventId}`, { docId: "", data: {} });
+          existingByKey.set(`ts:${summary}_${start}`, { docId: "", data: {} });
+          addedEvents++;
+        }
+
+        // Convert Reading, Submission, or Exam blocks into Dashboard & Readings tasks (skip past events older than 1 day)
+        const isUpcoming = new Date(start).getTime() >= Date.now() - 24 * 60 * 60 * 1000;
+        const isBookReading = lower.includes("reading") || lower.includes("book reading") || lower.includes("pre-read");
+        const isSubmission = type === "deadline" || lower.includes("submission") || lower.includes("due");
+        const isExam = type === "exam";
+
+        const taskTitle = `${summary} (${new Date(start).toLocaleDateString(undefined, { month: "short", day: "numeric" })})`;
+        if (isUpcoming && (isBookReading || isSubmission || isExam) && !existingTasks.has(summary) && !existingTasks.has(taskTitle)) {
+          await addDoc(collection(db, "tasks"), {
+            user_id: user.uid,
+            subject_id: matchedSubjectId,
+            title: taskTitle,
+            notes: description || `Synced from Google Calendar (${cal.summary})`,
+            kind: isBookReading ? "pre_read" : "assignment",
+            priority: isExam || isSubmission ? "high" : "medium",
+            status: "todo",
+            source: "Google Calendar",
+            due_at: start,
+            created_at: new Date().toISOString(),
+          });
+          existingTasks.add(taskTitle);
+          addedTasks++;
+        }
+      }
+
+      pageToken = data.nextPageToken || "";
+      if (!pageToken) break;
     }
   }
 
-  return { events: addedEvents, tasks: addedTasks };
+  return {
+    events: addedEvents,
+    updatedEvents,
+    tasks: addedTasks,
+    calendarsSynced: calendars,
+  };
+}
+
+// Clear all Google-synced calendar events if user wants a clean re-sync
+export async function clearSyncedCalendarEvents(): Promise<number> {
+  const user = auth.currentUser;
+  if (!user) return 0;
+  const snap = await getDocs(query(collection(db, "calendar_events"), where("user_id", "==", user.uid)));
+  let removed = 0;
+  for (const d of snap.docs) {
+    const data = d.data();
+    if (data["google_event_id"] || data["calendar_id"]) {
+      await deleteDoc(doc(db, "calendar_events", d.id));
+      removed++;
+    }
+  }
+  return removed;
 }

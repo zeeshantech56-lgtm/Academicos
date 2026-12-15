@@ -1,22 +1,98 @@
-import { createFileRoute } from "@tanstack/react-router";
-import { useState } from "react";
+import { createFileRoute, Link } from "@tanstack/react-router";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Plus, Trash2, Calendar as CalendarIcon, Clock, MapPin } from "lucide-react";
+import {
+  Plus,
+  Trash2,
+  Calendar as CalendarIcon,
+  Clock,
+  MapPin,
+  RefreshCw,
+  ChevronLeft,
+  ChevronRight,
+  Hash,
+  ExternalLink,
+  CheckCircle2,
+  List,
+  LayoutGrid,
+  BookOpen,
+  ClipboardList,
+  SlidersHorizontal,
+} from "lucide-react";
 import { toast } from "sonner";
+import { auth } from "@/lib/firebase";
+import { onAuthStateChanged } from "firebase/auth";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { calendarEventsQuery, subjectsQuery, addCalendarEvent, deleteCalendarEvent, SUBJECT_COLORS } from "@/lib/data";
+import {
+  calendarEventsQuery,
+  subjectsQuery,
+  tasksQuery,
+  addCalendarEvent,
+  updateCalendarEvent,
+  deleteCalendarEvent,
+  addTask,
+  SUBJECT_COLORS,
+  KIND_LABEL,
+  type CalendarEvent,
+} from "@/lib/data";
+import {
+  DEFAULT_INTEGRATION_CONFIG,
+  isGoogleTokenValid,
+  loadIntegrationConfig,
+  requestFreshGoogleCalendarToken,
+  saveIntegrationConfig,
+  type IntegrationConfig,
+} from "@/lib/integrationsConfig";
+import { fetchGoogleCalendarList, syncRealGoogleCalendar } from "@/lib/autoSync";
 import { cn } from "@/lib/utils";
 
 export const Route = createFileRoute("/app/calendar")({ component: CalendarPage });
 
+function getMondayOfWeek(d: Date): Date {
+  const copy = new Date(d);
+  copy.setHours(0, 0, 0, 0);
+  const day = copy.getDay();
+  const diff = day === 0 ? -6 : 1 - day; // Monday as start of week
+  copy.setDate(copy.getDate() + diff);
+  return copy;
+}
+
+function isSameDay(a: Date, b: Date): boolean {
+  return (
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate()
+  );
+}
+
+function formatTimeRange(startIso: string, endIso?: string): string {
+  const s = new Date(startIso);
+  const startStr = s.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  if (!endIso || endIso === startIso) return startStr;
+  const e = new Date(endIso);
+  if (isNaN(e.getTime()) || e.getTime() <= s.getTime()) return startStr;
+  const endStr = e.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  return `${startStr} – ${endStr}`;
+}
+
 function CalendarPage() {
-  const { data: events = [] } = useQuery(calendarEventsQuery);
+  const { data: events = [], isLoading: eventsLoading } = useQuery(calendarEventsQuery);
   const { data: subjects = [] } = useQuery(subjectsQuery);
+  const { data: tasks = [] } = useQuery(tasksQuery);
   const qc = useQueryClient();
+
+  const [config, setConfig] = useState<IntegrationConfig>(DEFAULT_INTEGRATION_CONFIG);
+  const [syncingGoogle, setSyncingGoogle] = useState(false);
+  const [viewMode, setViewMode] = useState<"week" | "list">("week");
+  const [weekStart, setWeekStart] = useState<Date>(() => getMondayOfWeek(new Date()));
+  const [subjectFilter, setSubjectFilter] = useState<string>("all");
+
+  // Add event dialog
   const [open, setOpen] = useState(false);
   const [f, setF] = useState({
     title: "",
@@ -24,10 +100,194 @@ function CalendarPage() {
     start_at: "",
     end_at: "",
     location: "",
-    type: "class" as const,
+    type: "class" as "class" | "exam" | "deadline" | "meeting",
   });
 
-  const bySubject = Object.fromEntries(subjects.map((s) => [s.id, s]));
+  // Event detail / Slack-linking modal
+  const [selectedEvent, setSelectedEvent] = useState<CalendarEvent | null>(null);
+  const [quickTaskTitle, setQuickTaskTitle] = useState("");
+  const [quickTaskKind, setQuickTaskKind] = useState<"pre_read" | "post_read" | "assignment">("pre_read");
+
+  // Calendar selector modal
+  const [calendarsModalOpen, setCalendarsModalOpen] = useState(false);
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (user) => {
+      if (!user) return;
+      const loaded = await loadIntegrationConfig(user.uid);
+      setConfig(loaded);
+    });
+    return () => unsub();
+  }, []);
+
+  const bySubject = useMemo(
+    () => Object.fromEntries(subjects.map((s) => [s.id, s])),
+    [subjects]
+  );
+
+  const filteredEvents = useMemo(() => {
+    if (subjectFilter === "all") return events;
+    if (subjectFilter === "unlinked") return events.filter((e) => !e.subject_id);
+    return events.filter((e) => e.subject_id === subjectFilter);
+  }, [events, subjectFilter]);
+
+  const weekDays = useMemo(() => {
+    return Array.from({ length: 7 }, (_, i) => {
+      const d = new Date(weekStart);
+      d.setDate(d.getDate() + i);
+      return d;
+    });
+  }, [weekStart]);
+
+  const groupedUpcoming = useMemo(() => {
+    const todayStart = new Date();
+    todayStart.setHours(0, 0, 0, 0);
+    const sorted = [...filteredEvents].filter(
+      (e) => new Date(e.start_at).getTime() >= todayStart.getTime() - 24 * 60 * 60 * 1000
+    );
+    const groups: { label: string; dateKey: string; items: CalendarEvent[] }[] = [];
+    const map = new Map<string, CalendarEvent[]>();
+
+    for (const ev of sorted) {
+      const d = new Date(ev.start_at);
+      const key = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+      if (!map.has(key)) map.set(key, []);
+      map.get(key)!.push(ev);
+    }
+
+    const today = new Date();
+    const tomorrow = new Date(today);
+    tomorrow.setDate(tomorrow.getDate() + 1);
+
+    for (const [key, items] of map.entries()) {
+      const firstItem = items[0];
+      if (!firstItem) continue;
+      const d = new Date(firstItem.start_at);
+      let label = d.toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric" });
+      if (isSameDay(d, today)) label = `Today · ${label}`;
+      else if (isSameDay(d, tomorrow)) label = `Tomorrow · ${label}`;
+      groups.push({ label, dateKey: key, items });
+    }
+    return groups;
+  }, [filteredEvents]);
+
+  async function handleConnectOrSyncGoogle(forceRefresh = false, customSelectedIds?: string[]) {
+    const user = auth.currentUser;
+    if (!user) {
+      toast.error("Please log in first.");
+      return;
+    }
+
+    setSyncingGoogle(true);
+    try {
+      let currentCfg = config;
+      let token = currentCfg.googleAccessToken || "";
+
+      if (forceRefresh || !isGoogleTokenValid(currentCfg)) {
+        const fresh = await requestFreshGoogleCalendarToken(currentCfg.googleEmail || user.email || undefined);
+        token = fresh.accessToken;
+        currentCfg = await saveIntegrationConfig(user.uid, currentCfg, {
+          googleConnected: true,
+          googleEmail: fresh.email,
+          googleAccessToken: fresh.accessToken,
+          googleTokenExpiresAt: fresh.expiresAt,
+        });
+        setConfig(currentCfg);
+      }
+
+      let report;
+      try {
+        report = await syncRealGoogleCalendar(
+          token,
+          customSelectedIds ?? currentCfg.googleSelectedCalendarIds
+        );
+      } catch (err: any) {
+        if (err?.status === 401) {
+          // Token rejected by Google: silently re-prompt once to get a valid token
+          const fresh = await requestFreshGoogleCalendarToken(currentCfg.googleEmail || user.email || undefined);
+          token = fresh.accessToken;
+          currentCfg = await saveIntegrationConfig(user.uid, currentCfg, {
+            googleConnected: true,
+            googleEmail: fresh.email,
+            googleAccessToken: fresh.accessToken,
+            googleTokenExpiresAt: fresh.expiresAt,
+          });
+          setConfig(currentCfg);
+          report = await syncRealGoogleCalendar(
+            token,
+            customSelectedIds ?? currentCfg.googleSelectedCalendarIds
+          );
+        } else {
+          throw err;
+        }
+      }
+
+      const selectedIds =
+        customSelectedIds && customSelectedIds.length > 0
+          ? customSelectedIds
+          : currentCfg.googleSelectedCalendarIds && currentCfg.googleSelectedCalendarIds.length > 0
+          ? currentCfg.googleSelectedCalendarIds
+          : report.calendarsSynced.map((c) => c.id);
+
+      const updated = await saveIntegrationConfig(user.uid, currentCfg, {
+        googleConnected: true,
+        googleLastSyncAt: new Date().toISOString(),
+        googleCalendars: report.calendarsSynced,
+        googleSelectedCalendarIds: selectedIds,
+      });
+      setConfig(updated);
+
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["calendarEvents"] }),
+        qc.invalidateQueries({ queryKey: ["tasks"] }),
+      ]);
+
+      toast.success(
+        `Google Calendar synced (${report.calendarsSynced.length} calendar${
+          report.calendarsSynced.length === 1 ? "" : "s"
+        }): ${report.events} new events, ${report.updatedEvents} updated, ${report.tasks} readings/deadlines added.`
+      );
+    } catch (err: any) {
+      if (err?.code === "auth/popup-closed-by-user") {
+        toast.info("Google authorization popup was closed.");
+      } else {
+        toast.error(err?.message || "Failed to sync Google Calendar");
+      }
+    } finally {
+      setSyncingGoogle(false);
+    }
+  }
+
+  async function handleOpenCalendarPicker() {
+    const user = auth.currentUser;
+    if (!user) return;
+    setCalendarsModalOpen(true);
+    if (isGoogleTokenValid(config) && config.googleAccessToken) {
+      try {
+        const list = await fetchGoogleCalendarList(config.googleAccessToken);
+        const updated = await saveIntegrationConfig(user.uid, config, {
+          googleCalendars: list,
+          googleSelectedCalendarIds:
+            config.googleSelectedCalendarIds?.length ? config.googleSelectedCalendarIds : list.map((c) => c.id),
+        });
+        setConfig(updated);
+      } catch {
+        // Keep cached calendars
+      }
+    }
+  }
+
+  async function toggleCalendarSelection(calId: string) {
+    const user = auth.currentUser;
+    if (!user) return;
+    const currentIds = config.googleSelectedCalendarIds || (config.googleCalendars || []).map((c) => c.id);
+    const exists = currentIds.includes(calId);
+    const nextIds = exists ? currentIds.filter((id) => id !== calId) : [...currentIds, calId];
+    const updated = await saveIntegrationConfig(user.uid, config, {
+      googleSelectedCalendarIds: nextIds,
+    });
+    setConfig(updated);
+  }
 
   async function handleAdd(e: React.FormEvent) {
     e.preventDefault();
@@ -53,127 +313,668 @@ function CalendarPage() {
     try {
       await deleteCalendarEvent(id);
       toast.success("Schedule item removed");
+      if (selectedEvent?.id === id) setSelectedEvent(null);
       qc.invalidateQueries({ queryKey: ["calendarEvents"] });
     } catch (err: any) {
       toast.error(err.message || "Failed to remove event");
     }
   }
 
+  async function handleLinkSubject(eventId: string, subjectId: string) {
+    const nextSubj = subjectId === "none" ? null : subjectId;
+    try {
+      await updateCalendarEvent(eventId, { subject_id: nextSubj });
+      setSelectedEvent((prev) => (prev ? { ...prev, subject_id: nextSubj } : null));
+      qc.invalidateQueries({ queryKey: ["calendarEvents"] });
+      toast.success("Linked calendar class to Slack subject!");
+    } catch (err: any) {
+      toast.error(err.message || "Failed to update subject link");
+    }
+  }
+
+  async function handleQuickAddTask(e: React.FormEvent) {
+    e.preventDefault();
+    if (!selectedEvent || !quickTaskTitle.trim()) return;
+    try {
+      await addTask({
+        title: quickTaskTitle.trim(),
+        kind: quickTaskKind,
+        priority: "medium",
+        status: "todo",
+        notes: `Linked to class: ${selectedEvent.title}`,
+        source: "Schedule",
+        subject_id: selectedEvent.subject_id || null,
+        due_at: selectedEvent.start_at,
+      });
+      setQuickTaskTitle("");
+      qc.invalidateQueries({ queryKey: ["tasks"] });
+      toast.success("Task added & linked to this class!");
+    } catch (err: any) {
+      toast.error(err.message || "Failed to add task");
+    }
+  }
+
+  const today = new Date();
+  const weekEnd = new Date(weekStart);
+  weekEnd.setDate(weekEnd.getDate() + 6);
+
+  const selectedSubject = selectedEvent?.subject_id ? bySubject[selectedEvent.subject_id] : null;
+  const relatedTasks = selectedEvent?.subject_id
+    ? tasks.filter((t) => t.subject_id === selectedEvent.subject_id && t.status !== "done")
+    : [];
+
   return (
-    <div className="space-y-8">
+    <div className="space-y-6">
+      {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-3xl font-extrabold">Academic Schedule</h1>
-          <p className="mt-1 text-sm text-muted-foreground">Manage your classes, exams, and weekly lecture timelines.</p>
+          <p className="mt-1 text-sm text-muted-foreground">
+            Your Google Calendar timetable linked directly with your Slack course subjects.
+          </p>
         </div>
-        <Dialog open={open} onOpenChange={setOpen}>
-          <DialogTrigger asChild>
-            <Button variant="cta"><Plus /> Add Schedule Item</Button>
-          </DialogTrigger>
-          <DialogContent>
-            <DialogHeader>
-              <DialogTitle>Add Class or Event</DialogTitle>
-            </DialogHeader>
-            <form onSubmit={handleAdd} className="space-y-4">
-              <div className="space-y-1.5">
-                <Label>Event / Class Title</Label>
-                <Input required placeholder="e.g. Corporate Finance Lecture 4" value={f.title} onChange={(e) => setF({ ...f, title: e.target.value })} />
-              </div>
-              <div className="grid grid-cols-2 gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex rounded-md border bg-background p-0.5">
+            <button
+              type="button"
+              onClick={() => setViewMode("week")}
+              className={cn(
+                "flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-semibold transition-colors",
+                viewMode === "week" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"
+              )}
+            >
+              <LayoutGrid className="h-3.5 w-3.5" /> Week
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode("list")}
+              className={cn(
+                "flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-semibold transition-colors",
+                viewMode === "list" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"
+              )}
+            >
+              <List className="h-3.5 w-3.5" /> Upcoming
+            </button>
+          </div>
+          <Dialog open={open} onOpenChange={setOpen}>
+            <DialogTrigger asChild>
+              <Button variant="outline" size="sm">
+                <Plus className="h-4 w-4 mr-1" /> Add Item
+              </Button>
+            </DialogTrigger>
+            <DialogContent>
+              <DialogHeader>
+                <DialogTitle>Add Class or Event</DialogTitle>
+              </DialogHeader>
+              <form onSubmit={handleAdd} className="space-y-4">
                 <div className="space-y-1.5">
-                  <Label>Type</Label>
-                  <Select value={f.type} onValueChange={(v: any) => setF({ ...f, type: v })}>
-                    <SelectTrigger><SelectValue /></SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="class">Class</SelectItem>
-                      <SelectItem value="exam">Exam</SelectItem>
-                      <SelectItem value="deadline">Project Deadline</SelectItem>
-                      <SelectItem value="meeting">Study Group / Meeting</SelectItem>
-                    </SelectContent>
-                  </Select>
+                  <Label>Event / Class Title</Label>
+                  <Input required placeholder="e.g. Consumer Behavior Lecture" value={f.title} onChange={(e) => setF({ ...f, title: e.target.value })} />
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
+                    <Label>Type</Label>
+                    <Select value={f.type} onValueChange={(v: any) => setF({ ...f, type: v })}>
+                      <SelectTrigger><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="class">Class</SelectItem>
+                        <SelectItem value="exam">Exam</SelectItem>
+                        <SelectItem value="deadline">Project Deadline</SelectItem>
+                        <SelectItem value="meeting">Study Group / Meeting</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>Subject (Slack Channel)</Label>
+                    <Select value={f.subject_id} onValueChange={(v) => setF({ ...f, subject_id: v })}>
+                      <SelectTrigger><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="none">No subject</SelectItem>
+                        {subjects.map((s) => (
+                          <SelectItem key={s.id} value={s.id}>{s.name}</SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
+                    <Label>Starts At</Label>
+                    <Input type="datetime-local" required value={f.start_at} onChange={(e) => setF({ ...f, start_at: e.target.value })} />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>Ends At</Label>
+                    <Input type="datetime-local" value={f.end_at} onChange={(e) => setF({ ...f, end_at: e.target.value })} />
+                  </div>
                 </div>
                 <div className="space-y-1.5">
-                  <Label>Subject</Label>
-                  <Select value={f.subject_id} onValueChange={(v) => setF({ ...f, subject_id: v })}>
-                    <SelectTrigger><SelectValue /></SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="none">No subject</SelectItem>
-                      {subjects.map((s) => (
-                        <SelectItem key={s.id} value={s.id}>{s.name}</SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
+                  <Label>Location / Room / Meet Link</Label>
+                  <Input placeholder="e.g. Hall B or Google Meet URL" value={f.location} onChange={(e) => setF({ ...f, location: e.target.value })} />
                 </div>
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div className="space-y-1.5">
-                  <Label>Starts At</Label>
-                  <Input type="datetime-local" required value={f.start_at} onChange={(e) => setF({ ...f, start_at: e.target.value })} />
-                </div>
-                <div className="space-y-1.5">
-                  <Label>Ends At</Label>
-                  <Input type="datetime-local" value={f.end_at} onChange={(e) => setF({ ...f, end_at: e.target.value })} />
-                </div>
-              </div>
-              <div className="space-y-1.5">
-                <Label>Location / Room / Zoom link</Label>
-                <Input placeholder="e.g. Hall B or Zoom URL" value={f.location} onChange={(e) => setF({ ...f, location: e.target.value })} />
-              </div>
-              <Button type="submit" variant="cta" className="w-full">Save to Schedule</Button>
-            </form>
-          </DialogContent>
-        </Dialog>
+                <Button type="submit" variant="cta" className="w-full">Save to Schedule</Button>
+              </form>
+            </DialogContent>
+          </Dialog>
+        </div>
       </div>
 
-      <div className="space-y-4">
-        {events.length === 0 ? (
-          <div className="rounded-lg border border-dashed bg-background p-12 text-center text-muted-foreground">
-            <CalendarIcon className="mx-auto h-8 w-8 opacity-40 mb-3" />
-            <p className="font-medium">No classes or schedule items yet.</p>
-            <p className="mt-1 text-sm">Add your upcoming lectures or sync your Google Calendar below.</p>
+      {/* Google Calendar Live Attachment Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border bg-background p-4 shadow-sm">
+        <div className="flex items-center gap-3">
+          <div className={cn(
+            "flex h-10 w-10 items-center justify-center rounded-md",
+            config.googleConnected ? "bg-emerald-50 text-emerald-600" : "bg-primary/10 text-primary"
+          )}>
+            <CalendarIcon className="h-5 w-5" />
           </div>
-        ) : (
-          <div className="grid gap-3">
-            {events.map((ev) => {
-              const subj = ev.subject_id ? bySubject[ev.subject_id] : null;
-              const start = new Date(ev.start_at);
+          <div>
+            <div className="flex items-center gap-2">
+              <span className="font-semibold text-sm">
+                {config.googleConnected ? "Google Calendar Attached" : "Google Calendar Not Attached"}
+              </span>
+              {config.googleConnected && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700">
+                  <CheckCircle2 className="h-3 w-3" /> {config.googleEmail || "Connected"}
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-muted-foreground">
+              {config.googleConnected ? (
+                <>
+                  {config.googleLastSyncAt
+                    ? `Last synced ${new Date(config.googleLastSyncAt).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}`
+                    : "Ready to pull your primary & shared Google Calendars"}
+                  {config.googleCalendars && config.googleCalendars.length > 0
+                    ? ` · ${(config.googleSelectedCalendarIds?.length || config.googleCalendars.length)}/${config.googleCalendars.length} calendars active`
+                    : ""}
+                </>
+              ) : (
+                "Attach your Google Calendar to automatically pull classes, reading blocks, and exams."
+              )}
+            </p>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {config.googleConnected && (
+            <Button variant="outline" size="sm" onClick={handleOpenCalendarPicker}>
+              <SlidersHorizontal className="h-3.5 w-3.5 mr-1.5" /> Calendars
+            </Button>
+          )}
+          <Button
+            variant="cta"
+            size="sm"
+            onClick={() => handleConnectOrSyncGoogle(!config.googleConnected)}
+            disabled={syncingGoogle}
+          >
+            <RefreshCw className={cn("h-3.5 w-3.5 mr-1.5", syncingGoogle && "animate-spin")} />
+            {syncingGoogle
+              ? "Syncing..."
+              : config.googleConnected
+              ? "Sync Google Calendar"
+              : "Connect Google Calendar"}
+          </Button>
+        </div>
+      </div>
+
+      {/* Subject (Slack Channel) Filter Pills */}
+      {subjects.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setSubjectFilter("all")}
+            className={cn(
+              "rounded-full border px-3 py-1 text-xs font-semibold transition-colors",
+              subjectFilter === "all"
+                ? "border-primary bg-primary text-primary-foreground"
+                : "bg-background text-muted-foreground hover:text-foreground"
+            )}
+          >
+            All ({events.length})
+          </button>
+          {subjects.map((s) => {
+            const count = events.filter((e) => e.subject_id === s.id).length;
+            if (count === 0) return null;
+            return (
+              <button
+                type="button"
+                key={s.id}
+                onClick={() => setSubjectFilter(s.id)}
+                className={cn(
+                  "flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors",
+                  subjectFilter === s.id
+                    ? "border-primary bg-primary text-primary-foreground"
+                    : "bg-background text-foreground hover:bg-surface"
+                )}
+              >
+                <span className={cn("h-2 w-2 rounded-full", SUBJECT_COLORS[s.color] || "bg-primary")} />
+                {s.name}
+                <span className="opacity-70">({count})</span>
+              </button>
+            );
+          })}
+          {events.some((e) => !e.subject_id) && (
+            <button
+              type="button"
+              onClick={() => setSubjectFilter("unlinked")}
+              className={cn(
+                "rounded-full border px-3 py-1 text-xs font-medium transition-colors",
+                subjectFilter === "unlinked"
+                  ? "border-primary bg-primary text-primary-foreground"
+                  : "bg-background text-muted-foreground hover:text-foreground"
+              )}
+            >
+              Unlinked ({events.filter((e) => !e.subject_id).length})
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Main Content */}
+      {eventsLoading ? (
+        <div className="rounded-lg border bg-background p-12 text-center text-sm text-muted-foreground">
+          Loading your schedule...
+        </div>
+      ) : viewMode === "week" ? (
+        <div className="space-y-4">
+          {/* Week Navigator */}
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border bg-background px-4 py-3">
+            <div className="flex items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  const prev = new Date(weekStart);
+                  prev.setDate(prev.getDate() - 7);
+                  setWeekStart(prev);
+                }}
+                aria-label="Previous week"
+              >
+                <ChevronLeft className="h-4 w-4" />
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setWeekStart(getMondayOfWeek(new Date()))}
+              >
+                Today
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  const next = new Date(weekStart);
+                  next.setDate(next.getDate() + 7);
+                  setWeekStart(next);
+                }}
+                aria-label="Next week"
+              >
+                <ChevronRight className="h-4 w-4" />
+              </Button>
+            </div>
+            <h2 className="font-display text-base font-bold">
+              {weekStart.toLocaleDateString(undefined, { month: "short", day: "numeric" })} –{" "}
+              {weekEnd.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })}
+            </h2>
+            <span className="text-xs text-muted-foreground">
+              Click any class to link Slack subject or view readings
+            </span>
+          </div>
+
+          {/* 7-Day Grid */}
+          <div className="grid gap-3 md:grid-cols-7">
+            {weekDays.map((day) => {
+              const isToday = isSameDay(day, today);
+              const dayEvents = filteredEvents.filter((ev) => isSameDay(new Date(ev.start_at), day));
               return (
-                <div key={ev.id} className="flex items-center justify-between rounded-lg border bg-background p-4 shadow-sm hover:border-primary/50 transition-colors">
-                  <div className="flex items-start gap-4">
-                    <div className="flex flex-col items-center justify-center rounded-md bg-surface px-3 py-2 text-center min-w-14">
-                      <span className="text-xs uppercase font-semibold text-muted-foreground">{start.toLocaleString("default", { month: "short" })}</span>
-                      <span className="text-xl font-extrabold text-foreground">{start.getDate()}</span>
-                    </div>
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className={cn("inline-block h-2 w-2 rounded-full", subj ? (SUBJECT_COLORS[subj.color] || "bg-primary") : "bg-primary")} />
-                        <h3 className="font-semibold text-foreground">{ev.title}</h3>
-                        <span className="rounded bg-muted px-2 py-0.5 text-[11px] font-medium capitalize text-muted-foreground">{ev.type}</span>
-                      </div>
-                      <div className="mt-1 flex flex-wrap items-center gap-4 text-xs text-muted-foreground">
-                        <span className="flex items-center gap-1">
-                          <Clock className="h-3.5 w-3.5" />
-                          {start.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
-                        </span>
-                        {subj && <span>Subject: <strong>{subj.name}</strong></span>}
-                        {ev.location && (
-                          <span className="flex items-center gap-1">
-                            <MapPin className="h-3.5 w-3.5" />
-                            {ev.location}
-                          </span>
-                        )}
-                      </div>
-                    </div>
+                <div
+                  key={day.toISOString()}
+                  className={cn(
+                    "flex min-h-[220px] flex-col rounded-lg border bg-background p-3",
+                    isToday && "border-primary ring-1 ring-primary/30"
+                  )}
+                >
+                  <div className="mb-3 flex items-center justify-between border-b pb-2">
+                    <span className={cn("text-xs font-semibold uppercase tracking-wide", isToday ? "text-primary" : "text-muted-foreground")}>
+                      {day.toLocaleDateString(undefined, { weekday: "short" })}
+                    </span>
+                    <span
+                      className={cn(
+                        "flex h-7 w-7 items-center justify-center rounded-full text-sm font-extrabold",
+                        isToday ? "bg-primary text-primary-foreground" : "text-foreground"
+                      )}
+                    >
+                      {day.getDate()}
+                    </span>
                   </div>
-                  <button onClick={() => handleDelete(ev.id)} className="text-muted-foreground hover:text-cta p-2" aria-label="Delete">
-                    <Trash2 className="h-4 w-4" />
-                  </button>
+                  <div className="flex-1 space-y-2">
+                    {dayEvents.length === 0 ? (
+                      <p className="py-6 text-center text-[11px] text-muted-foreground/60">No classes</p>
+                    ) : (
+                      dayEvents.map((ev) => {
+                        const subj = ev.subject_id ? bySubject[ev.subject_id] : null;
+                        return (
+                          <button
+                            type="button"
+                            key={ev.id}
+                            onClick={() => setSelectedEvent(ev)}
+                            className="w-full rounded-md border bg-surface/70 p-2 text-left transition-colors hover:border-primary hover:bg-surface"
+                          >
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className={cn(
+                                  "h-2 w-2 shrink-0 rounded-full",
+                                  subj ? SUBJECT_COLORS[subj.color] || "bg-primary" : "bg-primary"
+                                )}
+                              />
+                              <span className="truncate text-xs font-bold text-foreground">{ev.title}</span>
+                            </div>
+                            <p className="mt-1 text-[11px] font-medium text-muted-foreground">
+                              {formatTimeRange(ev.start_at, ev.end_at)}
+                            </p>
+                            {subj && (
+                              <p className="mt-1 inline-flex max-w-full items-center gap-1 truncate rounded bg-background px-1.5 py-0.5 text-[10px] font-semibold text-primary">
+                                {subj.slack_channel_name ? <Hash className="h-2.5 w-2.5 shrink-0" /> : null}
+                                <span className="truncate">{subj.name}</span>
+                              </p>
+                            )}
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
                 </div>
               );
             })}
           </div>
-        )}
-      </div>
+        </div>
+      ) : groupedUpcoming.length === 0 ? (
+        <div className="rounded-lg border border-dashed bg-background p-12 text-center text-muted-foreground">
+          <CalendarIcon className="mx-auto h-8 w-8 opacity-40 mb-3" />
+          <p className="font-medium">No classes or schedule items found.</p>
+          <p className="mt-1 text-sm">
+            Click <strong>{config.googleConnected ? "Sync Google Calendar" : "Connect Google Calendar"}</strong> above to pull your live timetable.
+          </p>
+        </div>
+      ) : (
+        <div className="space-y-6">
+          {groupedUpcoming.map((group) => (
+            <div key={group.dateKey} className="space-y-2">
+              <h3 className="text-sm font-bold uppercase tracking-wider text-muted-foreground">{group.label}</h3>
+              <div className="grid gap-3">
+                {group.items.map((ev) => {
+                  const subj = ev.subject_id ? bySubject[ev.subject_id] : null;
+                  return (
+                    <div
+                      key={ev.id}
+                      onClick={() => setSelectedEvent(ev)}
+                      className="flex cursor-pointer items-center justify-between rounded-lg border bg-background p-4 shadow-sm transition-colors hover:border-primary/50"
+                    >
+                      <div className="flex items-start gap-4">
+                        <div className="flex min-w-14 flex-col items-center justify-center rounded-md bg-surface px-3 py-2 text-center">
+                          <span className="text-xs font-semibold uppercase text-muted-foreground">
+                            {new Date(ev.start_at).toLocaleString("default", { month: "short" })}
+                          </span>
+                          <span className="text-xl font-extrabold text-foreground">
+                            {new Date(ev.start_at).getDate()}
+                          </span>
+                        </div>
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              className={cn(
+                                "inline-block h-2.5 w-2.5 rounded-full",
+                                subj ? SUBJECT_COLORS[subj.color] || "bg-primary" : "bg-primary"
+                              )}
+                            />
+                            <h4 className="font-semibold text-foreground">{ev.title}</h4>
+                            <span className="rounded bg-muted px-2 py-0.5 text-[11px] font-medium capitalize text-muted-foreground">
+                              {ev.type}
+                            </span>
+                            {subj && (
+                              <span className="inline-flex items-center gap-1 rounded-full bg-primary/10 px-2.5 py-0.5 text-[11px] font-semibold text-primary">
+                                {subj.slack_channel_name ? <Hash className="h-3 w-3" /> : null}
+                                {subj.name}
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-1.5 flex flex-wrap items-center gap-4 text-xs text-muted-foreground">
+                            <span className="flex items-center gap-1">
+                              <Clock className="h-3.5 w-3.5" />
+                              {formatTimeRange(ev.start_at, ev.end_at)}
+                            </span>
+                            {ev.location && (
+                              <span className="flex items-center gap-1">
+                                <MapPin className="h-3.5 w-3.5" />
+                                {ev.location}
+                              </span>
+                            )}
+                            {ev.calendar_name && (
+                              <span className="text-[11px] text-muted-foreground/80">
+                                Calendar: {ev.calendar_name}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleDelete(ev.id);
+                        }}
+                        className="p-2 text-muted-foreground hover:text-cta"
+                        aria-label="Delete"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Event Details & Slack Subject Linker Modal */}
+      <Dialog open={Boolean(selectedEvent)} onOpenChange={(o) => !o && setSelectedEvent(null)}>
+        <DialogContent className="max-w-lg">
+          {selectedEvent && (
+            <>
+              <DialogHeader>
+                <DialogTitle className="pr-6 text-xl font-extrabold">{selectedEvent.title}</DialogTitle>
+              </DialogHeader>
+              <div className="space-y-5">
+                <div className="space-y-2 rounded-lg bg-surface p-4 text-sm">
+                  <div className="flex items-center gap-2 text-foreground">
+                    <Clock className="h-4 w-4 text-primary" />
+                    <span className="font-medium">
+                      {new Date(selectedEvent.start_at).toLocaleDateString(undefined, {
+                        weekday: "long",
+                        month: "short",
+                        day: "numeric",
+                      })}{" "}
+                      · {formatTimeRange(selectedEvent.start_at, selectedEvent.end_at)}
+                    </span>
+                  </div>
+                  {selectedEvent.location && (
+                    <div className="flex items-center gap-2 text-muted-foreground">
+                      <MapPin className="h-4 w-4" />
+                      <span>{selectedEvent.location}</span>
+                    </div>
+                  )}
+                  {selectedEvent.calendar_name && (
+                    <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                      <CalendarIcon className="h-3.5 w-3.5" />
+                      <span>Google Calendar: {selectedEvent.calendar_name}</span>
+                    </div>
+                  )}
+                  {selectedEvent.html_link && (
+                    <a
+                      href={selectedEvent.html_link}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 text-xs font-semibold text-primary hover:underline"
+                    >
+                      Open in Google Calendar <ExternalLink className="h-3 w-3" />
+                    </a>
+                  )}
+                </div>
+
+                {/* Link to Slack Subject */}
+                <div className="space-y-1.5">
+                  <Label className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
+                    Linked Slack Subject
+                  </Label>
+                  <Select
+                    value={selectedEvent.subject_id || "none"}
+                    onValueChange={(val) => handleLinkSubject(selectedEvent.id, val)}
+                  >
+                    <SelectTrigger>
+                      <SelectValue placeholder="Choose matching Slack subject" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="none">No linked subject</SelectItem>
+                      {subjects.map((s) => (
+                        <SelectItem key={s.id} value={s.id}>
+                          {s.slack_channel_name ? `#${s.slack_channel_name} — ` : ""}
+                          {s.name}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  {selectedSubject?.slack_channel_name && (
+                    <p className="flex items-center gap-1 text-xs text-primary">
+                      <Hash className="h-3.5 w-3.5" />
+                      Connected to Slack channel <strong>#{selectedSubject.slack_channel_name}</strong>
+                    </p>
+                  )}
+                </div>
+
+                {/* Related Tasks & Readings from Slack/Calendar for this Subject */}
+                <div className="space-y-2 border-t pt-4">
+                  <div className="flex items-center justify-between">
+                    <h4 className="flex items-center gap-1.5 text-sm font-bold">
+                      <BookOpen className="h-4 w-4 text-primary" />
+                      Related Pre-reads &amp; Assignments
+                    </h4>
+                    <Link to="/app/readings" className="text-xs font-semibold text-primary hover:underline">
+                      View all →
+                    </Link>
+                  </div>
+                  {!selectedEvent.subject_id ? (
+                    <p className="text-xs text-muted-foreground">
+                      Link a Slack subject above to see related pre-reads and assignments for this class.
+                    </p>
+                  ) : relatedTasks.length === 0 ? (
+                    <p className="text-xs text-muted-foreground">
+                      No open readings or assignments for {selectedSubject?.name} yet.
+                    </p>
+                  ) : (
+                    <ul className="max-h-40 space-y-1.5 overflow-y-auto">
+                      {relatedTasks.map((t) => (
+                        <li key={t.id} className="flex items-center justify-between rounded border bg-background px-3 py-2 text-xs">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <ClipboardList className="h-3.5 w-3.5 shrink-0 text-primary" />
+                            <span className="truncate font-medium">{t.title}</span>
+                          </div>
+                          <span className="ml-2 shrink-0 rounded bg-surface px-2 py-0.5 text-[10px] font-semibold">
+                            {KIND_LABEL[t.kind] || t.kind}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+
+                  {/* Quick Add Task for this Class */}
+                  <form onSubmit={handleQuickAddTask} className="mt-3 flex gap-2">
+                    <Input
+                      placeholder="Add pre-read or assignment for this class..."
+                      value={quickTaskTitle}
+                      onChange={(e) => setQuickTaskTitle(e.target.value)}
+                      className="h-8 text-xs"
+                    />
+                    <Select value={quickTaskKind} onValueChange={(v: any) => setQuickTaskKind(v)}>
+                      <SelectTrigger className="h-8 w-28 text-xs">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="pre_read">Pre-read</SelectItem>
+                        <SelectItem value="post_read">Post-read</SelectItem>
+                        <SelectItem value="assignment">Assignment</SelectItem>
+                      </SelectContent>
+                    </Select>
+                    <Button type="submit" size="sm" variant="cta" className="h-8 px-3 text-xs">
+                      Add
+                    </Button>
+                  </form>
+                </div>
+
+                <div className="flex justify-end border-t pt-3">
+                  <Button variant="ghost" size="sm" className="text-xs text-cta" onClick={() => handleDelete(selectedEvent.id)}>
+                    <Trash2 className="h-3.5 w-3.5 mr-1" /> Delete Event
+                  </Button>
+                </div>
+              </div>
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      {/* Google Calendar Selector Modal */}
+      <Dialog open={calendarsModalOpen} onOpenChange={setCalendarsModalOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Select Google Calendars to Sync</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-3">
+            <p className="text-xs text-muted-foreground">
+              Choose which calendars from your Google account ({config.googleEmail}) should sync into your Academic Schedule.
+            </p>
+            {(config.googleCalendars || []).length === 0 ? (
+              <p className="py-4 text-center text-sm text-muted-foreground">
+                Click "Sync with Selection" below to load your Google Calendars.
+              </p>
+            ) : (
+              <div className="max-h-64 space-y-2 overflow-y-auto">
+                {(config.googleCalendars || []).map((cal) => {
+                  const checked = (
+                    config.googleSelectedCalendarIds?.length
+                      ? config.googleSelectedCalendarIds
+                      : (config.googleCalendars || []).map((c) => c.id)
+                  ).includes(cal.id);
+                  return (
+                    <label
+                      key={cal.id}
+                      className="flex cursor-pointer items-center justify-between rounded-md border p-3 hover:bg-surface"
+                    >
+                      <div className="flex items-center gap-3">
+                        <Checkbox checked={checked} onCheckedChange={() => toggleCalendarSelection(cal.id)} />
+                        <div>
+                          <p className="text-sm font-medium">{cal.summary}</p>
+                          <p className="text-[11px] text-muted-foreground">
+                            {cal.primary ? "Primary Calendar" : "Shared / Secondary Calendar"}
+                          </p>
+                        </div>
+                      </div>
+                    </label>
+                  );
+                })}
+              </div>
+            )}
+            <Button
+              variant="cta"
+              className="w-full"
+              disabled={syncingGoogle}
+              onClick={async () => {
+                setCalendarsModalOpen(false);
+                await handleConnectOrSyncGoogle(false, config.googleSelectedCalendarIds);
+              }}
+            >
+              {syncingGoogle ? "Syncing..." : "Sync Selected Calendars"}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

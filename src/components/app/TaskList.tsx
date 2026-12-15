@@ -52,11 +52,12 @@ export function TaskList({ tasks, empty }: { tasks: Task[]; empty: string }) {
             <div className="min-w-0 flex-1">
               <p className={cn("truncate font-medium", t.status === "done" && "text-muted-foreground line-through")}>{t.title}</p>
               <p className="flex items-center gap-2 text-xs text-muted-foreground">
-                {s && <><span className={cn("h-2 w-2 rounded-sm", SUBJECT_COLORS[s.color] ?? "bg-primary")} />{s.name} Â·</>}
+                {s && <><span className={cn("h-2 w-2 rounded-sm", SUBJECT_COLORS[s.color] ?? "bg-primary")} />{s.name} ·</>}
                 {KIND_LABEL[t.kind] || t.kind}
+                {t.source && t.source !== "manual" && <span className="rounded bg-surface px-1.5 py-0.5 text-[10px] font-medium text-primary">{t.source}</span>}
               </p>
             </div>
-            <span className={cn("hidden text-sm sm:block", overdue ? "font-semibold text-cta" : "text-muted-foreground")}>{overdue ? "Overdue Â· " : ""}{formatDue(t.due_at)}</span>
+            <span className={cn("hidden text-sm sm:block", overdue ? "font-semibold text-cta" : "text-muted-foreground")}>{overdue ? "Overdue · " : ""}{formatDue(t.due_at)}</span>
             <button onClick={() => remove(t)} className="text-muted-foreground opacity-0 hover:text-cta group-hover:opacity-100" aria-label="Delete"><Trash2 className="h-4 w-4" /></button>
           </li>
         );
