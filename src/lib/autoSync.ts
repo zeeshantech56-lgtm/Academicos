@@ -17,7 +17,7 @@ export interface CalendarSyncReport {
   calendarsSynced: GoogleCalendarListItem[];
 }
 
-// Channels to exclude from academic subjects (noise / administrative)
+// Channels to exclude from academic subjects (noise / social / cohort-wide)
 const NON_SUBJECT_CHANNELS = new Set([
   "social",
   "request-time-off",
@@ -26,10 +26,78 @@ const NON_SUBJECT_CHANNELS = new Set([
   "daadi-maa-ke-nuske",
   "library-ledger",
   "all-crucible",
+  "teaching-assistants",
+  "quant-me-in",
+  "quant-querors",
+  "quant-tastics",
   "general",
   "random",
   "pg",
 ]);
+
+// General announcement channels to scan for tasks/readings even though they aren't a single Subject
+const ANNOUNCEMENT_SCAN_CHANNELS = new Set([
+  "all-crucible",
+  "teaching-assistants",
+]);
+
+const MOCK_SUBJECT_NAMES = new Set([
+  "Corporate Finance",
+  "Marketing Management",
+  "Operations & Supply Chain",
+  "Business Analytics",
+]);
+
+const MOCK_EVENT_TITLES = new Set([
+  "Corporate Finance: Capital Structure",
+  "Corporate Finance: Valuation Lab",
+  "Marketing Mgmt: Customer Lifetime Value",
+  "Marketing Mgmt: Digital Campaigns",
+  "Operations: Process Flow & Inventory",
+  "Analytics: Machine Learning in Business",
+]);
+
+// Remove leftover mock/demo subjects, tasks, and calendar events created by the old sample generator
+export async function clearMockAndDemoData(): Promise<{ tasks: number; subjects: number; events: number }> {
+  const user = auth.currentUser;
+  if (!user) return { tasks: 0, subjects: 0, events: 0 };
+
+  let tasksRemoved = 0;
+  let subjectsRemoved = 0;
+  let eventsRemoved = 0;
+
+  const [taskSnap, subjSnap, evSnap] = await Promise.all([
+    getDocs(query(collection(db, "tasks"), where("user_id", "==", user.uid))),
+    getDocs(query(collection(db, "subjects"), where("user_id", "==", user.uid))),
+    getDocs(query(collection(db, "calendar_events"), where("user_id", "==", user.uid))),
+  ]);
+
+  for (const d of taskSnap.docs) {
+    const data = d.data();
+    if (data["source"] === "automated_sync") {
+      await deleteDoc(doc(db, "tasks", d.id));
+      tasksRemoved++;
+    }
+  }
+
+  for (const d of subjSnap.docs) {
+    const data = d.data();
+    if (!data["slack_channel_id"] && MOCK_SUBJECT_NAMES.has(data["name"] as string)) {
+      await deleteDoc(doc(db, "subjects", d.id));
+      subjectsRemoved++;
+    }
+  }
+
+  for (const d of evSnap.docs) {
+    const data = d.data();
+    if (!data["google_event_id"] && !data["calendar_id"] && MOCK_EVENT_TITLES.has(data["title"] as string)) {
+      await deleteDoc(doc(db, "calendar_events", d.id));
+      eventsRemoved++;
+    }
+  }
+
+  return { tasks: tasksRemoved, subjects: subjectsRemoved, events: eventsRemoved };
+}
 
 const STOP_WORDS = new Set([
   "the", "and", "for", "with", "into", "intro", "introduction", "to", "of",
@@ -100,14 +168,50 @@ export function matchSubjectForText(
   return bestId;
 }
 
-// AI parser for academic keywords in Slack messages
-export function parseAcademicMessage(text: string): {
+// Clean Slack mrkdwn syntax (<#C|name>, <url|label>, <@U>) into readable text
+export function cleanSlackText(raw: string): string {
+  return raw
+    .replace(/<#[A-Z0-9]+\|([^>]+)>/g, "#$1")
+    .replace(/<(https?:\/\/[^|>]+)\|([^>]+)>/g, "$2 ($1)")
+    .replace(/<(https?:\/\/[^>]+)>/g, "$1")
+    .replace(/<@[A-Z0-9]+>/g, "@member")
+    .replace(/<!channel>|<!here>|<!everyone>/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+// Extract readable text + attached file titles from a Slack message object
+export function extractSlackMessageContent(msg: any): string {
+  const parts: string[] = [];
+  if (msg.text) parts.push(msg.text);
+  if (Array.isArray(msg.attachments)) {
+    for (const att of msg.attachments) {
+      if (att.title) parts.push(att.title);
+      if (att.text) parts.push(att.text);
+    }
+  }
+  if (Array.isArray(msg.files)) {
+    for (const f of msg.files) {
+      if (f.title || f.name) {
+        parts.push(`File: ${f.title || f.name}${f.permalink ? ` (${f.permalink})` : ""}`);
+      }
+    }
+  }
+  return parts.join("\n").trim();
+}
+
+// AI parser for academic keywords in Slack messages anchored to the message timestamp
+export function parseAcademicMessage(
+  rawText: string,
+  slackTs?: string
+): {
   kind: "assignment" | "pre_read" | "post_read" | "announcement";
   title: string;
   notes: string;
   due_at: string | null;
   priority: "high" | "medium" | "low";
 } {
+  const text = cleanSlackText(rawText);
   const lower = text.toLowerCase();
 
   let kind: "assignment" | "pre_read" | "post_read" | "announcement" = "assignment";
@@ -117,7 +221,10 @@ export function parseAcademicMessage(text: string): {
     lower.includes("preread") ||
     lower.includes("reading for class") ||
     lower.includes("before class") ||
-    lower.includes("read chapter")
+    lower.includes("read chapter") ||
+    lower.includes("reading material") ||
+    lower.includes("case study") ||
+    lower.includes("hbr")
   ) {
     kind = "pre_read";
   } else if (
@@ -125,10 +232,12 @@ export function parseAcademicMessage(text: string): {
     lower.includes("post read") ||
     lower.includes("postread") ||
     lower.includes("recap") ||
-    lower.includes("supplementary")
+    lower.includes("supplementary") ||
+    lower.includes("slides") ||
+    lower.includes("deck shared")
   ) {
     kind = "post_read";
-  } else if (lower.includes("announcement") || lower.includes("note:") || lower.includes("fyi")) {
+  } else if (lower.includes("announcement") || lower.includes("reminder") || lower.includes("note:") || lower.includes("fyi")) {
     kind = "announcement";
   }
 
@@ -136,6 +245,7 @@ export function parseAcademicMessage(text: string): {
   if (
     lower.includes("urgent") ||
     lower.includes("exam") ||
+    lower.includes("quiz") ||
     lower.includes("graded") ||
     lower.includes("final submission") ||
     lower.includes("asap") ||
@@ -146,31 +256,47 @@ export function parseAcademicMessage(text: string): {
     priority = "low";
   }
 
+  const baseDate = slackTs ? new Date(parseFloat(slackTs) * 1000) : new Date();
   let due_at: string | null = null;
-  const now = new Date();
-  if (lower.includes("tomorrow")) {
-    const d = new Date(now);
+
+  // Check for explicit month/day mentions like "16 Dec", "Dec 18", "17th December"
+  const monthNames = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+  const dateMatch1 = lower.match(/\b(\d{1,2})(?:st|nd|rd|th)?\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b/);
+  const dateMatch2 = lower.match(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+(\d{1,2})(?:st|nd|rd|th)?\b/);
+
+  if (dateMatch1) {
+    const day = parseInt(dateMatch1[1]!, 10);
+    const month = monthNames.indexOf(dateMatch1[2]!);
+    const d = new Date(baseDate.getFullYear(), month, day, kind === "pre_read" ? 9 : 23, 59, 0, 0);
+    due_at = d.toISOString();
+  } else if (dateMatch2) {
+    const month = monthNames.indexOf(dateMatch2[1]!);
+    const day = parseInt(dateMatch2[2]!, 10);
+    const d = new Date(baseDate.getFullYear(), month, day, kind === "pre_read" ? 9 : 23, 59, 0, 0);
+    due_at = d.toISOString();
+  } else if (lower.includes("tomorrow")) {
+    const d = new Date(baseDate);
     d.setDate(d.getDate() + 1);
     d.setHours(kind === "pre_read" ? 9 : 23, 59, 0, 0);
     due_at = d.toISOString();
   } else if (lower.includes("tonight") || lower.includes("today")) {
-    const d = new Date(now);
+    const d = new Date(baseDate);
     d.setHours(23, 59, 0, 0);
     due_at = d.toISOString();
   } else {
-    const d = new Date(now);
-    d.setDate(d.getDate() + (kind === "pre_read" ? 1 : 3));
+    const d = new Date(baseDate);
+    d.setDate(d.getDate() + (kind === "pre_read" ? 1 : 2));
     d.setHours(kind === "pre_read" ? 9 : 23, 59, 0, 0);
     due_at = d.toISOString();
   }
 
-  const lines = text
+  const lines = rawText
     .split("\n")
-    .map((l) => l.trim())
+    .map((l) => cleanSlackText(l))
     .filter(Boolean);
-  let title = lines[0] || text.substring(0, 70);
-  if (title.length > 80) {
-    title = title.substring(0, 77) + "...";
+  let title = lines[0] || text.substring(0, 85);
+  if (title.length > 90) {
+    title = title.substring(0, 87) + "...";
   }
 
   return {
@@ -262,6 +388,9 @@ export async function syncRealSlack(token: string): Promise<SlackSyncReport> {
     if (!cursor) break;
   }
 
+  // Automatically clean up any leftover old mock/demo items before syncing real Slack data
+  await clearMockAndDemoData();
+
   const existingSubjSnap = await getDocs(query(collection(db, "subjects"), where("user_id", "==", user.uid)));
   const subjectMap = new Map<string, { id: string; slack_channel_name?: string | null }>();
   existingSubjSnap.docs.forEach((d) => {
@@ -286,6 +415,9 @@ export async function syncRealSlack(token: string): Promise<SlackSyncReport> {
   const academicChannels = allChannels.filter(
     (ch) => !ch.is_archived && !NON_SUBJECT_CHANNELS.has(ch.name.toLowerCase())
   );
+
+  // First ensure all academic channels exist as Subjects
+  const channelsToScan: { ch: any; subjectId: string | null }[] = [];
 
   for (const ch of academicChannels) {
     const { name: subjectName, code: subjectCode } = cleanSubjectName(ch.name);
@@ -313,7 +445,25 @@ export async function syncRealSlack(token: string): Promise<SlackSyncReport> {
         slack_channel_name: ch.name,
       });
     }
+    channelsToScan.push({ ch, subjectId });
+  }
 
+  // Also scan cohort-wide announcement channels (all-crucible, teaching-assistants) and match to subjects
+  for (const ch of allChannels) {
+    if (!ch.is_archived && ANNOUNCEMENT_SCAN_CHANNELS.has(ch.name.toLowerCase())) {
+      channelsToScan.push({ ch, subjectId: null });
+    }
+  }
+
+  const subjectsForMatch = Array.from(subjectMap.entries()).map(([name, info]) => ({
+    id: info.id,
+    name,
+    slack_channel_name: info.slack_channel_name || null,
+  }));
+
+  const cutoffMs = Date.now() - 45 * 24 * 60 * 60 * 1000;
+
+  for (const { ch, subjectId } of channelsToScan) {
     try {
       if (token.startsWith("xoxb-") && !ch.is_member && !ch.is_private) {
         await callSlackApi("conversations.join", token, { channel: ch.id }).catch(() => {});
@@ -321,7 +471,7 @@ export async function syncRealSlack(token: string): Promise<SlackSyncReport> {
 
       const histData = await callSlackApi("conversations.history", token, {
         channel: ch.id,
-        limit: 30,
+        limit: 50,
       });
 
       if (!histData.ok) {
@@ -334,13 +484,20 @@ export async function syncRealSlack(token: string): Promise<SlackSyncReport> {
       channelsReadable++;
       if (Array.isArray(histData.messages)) {
         for (const msg of histData.messages) {
-          if (!msg.text || msg.subtype) continue;
+          if (msg.subtype && msg.subtype !== "file_share") continue;
+          const content = extractSlackMessageContent(msg);
+          if (!content) continue;
 
-          const lower = msg.text.toLowerCase();
+          const msgMs = msg.ts ? parseFloat(msg.ts) * 1000 : Date.now();
+          const lower = content.toLowerCase();
           const isAcademic =
-            lower.includes("read") ||
             lower.includes("pre-read") ||
+            lower.includes("pre read") ||
+            lower.includes("preread") ||
             lower.includes("post-read") ||
+            lower.includes("post read") ||
+            lower.includes("postread") ||
+            lower.includes("read") ||
             lower.includes("assignment") ||
             lower.includes("submission") ||
             lower.includes("submit") ||
@@ -353,15 +510,22 @@ export async function syncRealSlack(token: string): Promise<SlackSyncReport> {
             lower.includes("presentation") ||
             lower.includes("quiz") ||
             lower.includes("deck") ||
-            lower.includes("syllabus");
+            lower.includes("syllabus") ||
+            Array.isArray(msg.files);
 
           if (!isAcademic) continue;
 
-          const parsed = parseAcademicMessage(msg.text);
+          const parsed = parseAcademicMessage(content, msg.ts);
+          // Skip very old messages whose extracted due date is more than 30 days in the past
+          const dueMs = parsed.due_at ? new Date(parsed.due_at).getTime() : msgMs;
+          if (msgMs < cutoffMs && dueMs < Date.now() - 14 * 24 * 60 * 60 * 1000) continue;
+
+          const resolvedSubjectId = subjectId || matchSubjectForText(content, subjectsForMatch);
+
           if (!existingTasks.has(parsed.title)) {
             await addDoc(collection(db, "tasks"), {
               user_id: user.uid,
-              subject_id: subjectId,
+              subject_id: resolvedSubjectId,
               title: parsed.title,
               notes: parsed.notes,
               kind: parsed.kind,

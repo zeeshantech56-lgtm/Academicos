@@ -29,6 +29,7 @@ import {
   type IntegrationConfig,
 } from "@/lib/integrationsConfig";
 import {
+  clearMockAndDemoData,
   clearSyncedCalendarEvents,
   relinkCalendarEventsToSubjects,
   syncRealGoogleCalendar,
@@ -288,6 +289,17 @@ function Integrations() {
     );
   }
 
+  async function handleClearDemoData() {
+    const res = await clearMockAndDemoData();
+    await invalidateAllData();
+    const total = res.tasks + res.subjects + res.events;
+    toast.success(
+      total > 0
+        ? `Removed ${res.tasks} old sample tasks, ${res.subjects} sample subjects, and ${res.events} sample events.`
+        : "No old sample/demo items found — all data is real!"
+    );
+  }
+
   async function handleClearAndResyncCalendar() {
     if (!config.googleConnected) return;
     setSyncingGoogle(true);
@@ -362,9 +374,14 @@ function Integrations() {
       <div className="rounded-xl border bg-surface p-6 shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h2 className="text-lg font-bold">Cross-Platform Sync Rules</h2>
-          <Button variant="outline" size="sm" onClick={handleRelink} className="text-xs">
-            <Link2 className="h-3.5 w-3.5 mr-1.5" /> Re-link Calendar ↔ Slack Subjects
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="outline" size="sm" onClick={handleClearDemoData} className="text-xs">
+              <Trash2 className="h-3.5 w-3.5 mr-1.5" /> Clean Old Sample Items
+            </Button>
+            <Button variant="outline" size="sm" onClick={handleRelink} className="text-xs">
+              <Link2 className="h-3.5 w-3.5 mr-1.5" /> Re-link Calendar ↔ Slack Subjects
+            </Button>
+          </div>
         </div>
         <ul className="mt-3 space-y-2 text-sm text-muted-foreground">
           <li className="flex items-start gap-2">
