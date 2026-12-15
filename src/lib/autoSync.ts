@@ -541,16 +541,17 @@ export async function syncRealGoogleCalendar(
           existingByKey.get(`ts:${summary}_${start}`);
 
         if (existingMatch) {
-          // Update metadata or subject link if missing/changed
+          // Update metadata or subject link if missing/changed (only if docId is valid)
           const cur = existingMatch.data;
           if (
-            (!cur.subject_id && matchedSubjectId) ||
-            !cur.calendar_name ||
-            cur.end_at !== end ||
-            cur.location !== location
+            existingMatch.docId &&
+            ((!cur["subject_id"] && matchedSubjectId) ||
+              !cur["calendar_name"] ||
+              cur["end_at"] !== end ||
+              cur["location"] !== location)
           ) {
-            await updateDoc(doc(db, "calendar_events", existingMatch.docId), {
-              subject_id: cur.subject_id || matchedSubjectId,
+            const updates = {
+              subject_id: cur["subject_id"] || matchedSubjectId,
               calendar_id: cal.id,
               calendar_name: cal.summary,
               google_event_id: googleEventId,
@@ -558,11 +559,13 @@ export async function syncRealGoogleCalendar(
               location,
               description,
               html_link: htmlLink,
-            });
+            };
+            await updateDoc(doc(db, "calendar_events", existingMatch.docId), updates);
+            Object.assign(existingMatch.data, updates);
             updatedEvents++;
           }
         } else {
-          await addDoc(collection(db, "calendar_events"), {
+          const newEventData = {
             user_id: user.uid,
             subject_id: matchedSubjectId,
             title: summary,
@@ -575,9 +578,11 @@ export async function syncRealGoogleCalendar(
             calendar_id: cal.id,
             calendar_name: cal.summary,
             type,
-          });
-          if (googleEventId) existingByKey.set(`gid:${googleEventId}`, { docId: "", data: {} });
-          existingByKey.set(`ts:${summary}_${start}`, { docId: "", data: {} });
+          };
+          const createdRef = await addDoc(collection(db, "calendar_events"), newEventData);
+          const entry = { docId: createdRef.id, data: newEventData };
+          if (googleEventId) existingByKey.set(`gid:${googleEventId}`, entry);
+          existingByKey.set(`ts:${summary}_${start}`, entry);
           addedEvents++;
         }
 
