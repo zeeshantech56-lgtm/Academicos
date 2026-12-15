@@ -36,9 +36,11 @@ import {
   updateCalendarEvent,
   deleteCalendarEvent,
   addTask,
+  updateTask,
   SUBJECT_COLORS,
   KIND_LABEL,
   type CalendarEvent,
+  type Task,
 } from "@/lib/data";
 import {
   DEFAULT_INTEGRATION_CONFIG,
@@ -92,6 +94,7 @@ function CalendarPage() {
   );
   const [syncingGoogle, setSyncingGoogle] = useState(false);
   const [viewMode, setViewMode] = useState<"week" | "list">("week");
+  const [itemTypeFilter, setItemTypeFilter] = useState<"all" | "classes" | "tasks">("all");
   const [weekStart, setWeekStart] = useState<Date>(() => getMondayOfWeek(new Date()));
   const [subjectFilter, setSubjectFilter] = useState<string>("all");
 
@@ -128,6 +131,28 @@ function CalendarPage() {
     [subjects]
   );
 
+  // Only Subjects that actually appear on the Google Calendar
+  const calendarSubjectIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const ev of events) {
+      if (ev.subject_id) ids.add(ev.subject_id);
+    }
+    return ids;
+  }, [events]);
+
+  const calendarTasks = useMemo(() => {
+    const base = tasks.filter((t) => {
+      if (!t.due_at) return false;
+      if (calendarSubjectIds.size > 0) {
+        return Boolean(t.subject_id && calendarSubjectIds.has(t.subject_id));
+      }
+      return true;
+    });
+    if (subjectFilter === "all") return base;
+    if (subjectFilter === "unlinked") return base.filter((t) => !t.subject_id);
+    return base.filter((t) => t.subject_id === subjectFilter);
+  }, [tasks, calendarSubjectIds, subjectFilter]);
+
   const filteredEvents = useMemo(() => {
     if (subjectFilter === "all") return events;
     if (subjectFilter === "unlinked") return events.filter((e) => !e.subject_id);
@@ -145,17 +170,36 @@ function CalendarPage() {
   const groupedUpcoming = useMemo(() => {
     const todayStart = new Date();
     todayStart.setHours(0, 0, 0, 0);
-    const sorted = [...filteredEvents].filter(
-      (e) => new Date(e.start_at).getTime() >= todayStart.getTime() - 24 * 60 * 60 * 1000
-    );
-    const groups: { label: string; dateKey: string; items: CalendarEvent[] }[] = [];
-    const map = new Map<string, CalendarEvent[]>();
+    const minTs = todayStart.getTime() - 24 * 60 * 60 * 1000;
 
-    for (const ev of sorted) {
-      const d = new Date(ev.start_at);
+    type UnifiedRow =
+      | { kind: "event"; ts: number; dateStr: string; event: CalendarEvent }
+      | { kind: "task"; ts: number; dateStr: string; task: Task };
+
+    const rows: UnifiedRow[] = [];
+    if (itemTypeFilter !== "tasks") {
+      for (const ev of filteredEvents) {
+        const ts = new Date(ev.start_at).getTime();
+        if (ts >= minTs) rows.push({ kind: "event", ts, dateStr: ev.start_at, event: ev });
+      }
+    }
+    if (itemTypeFilter !== "classes") {
+      for (const t of calendarTasks) {
+        if (!t.due_at) continue;
+        const ts = new Date(t.due_at).getTime();
+        if (ts >= minTs) rows.push({ kind: "task", ts, dateStr: t.due_at, task: t });
+      }
+    }
+    rows.sort((a, b) => a.ts - b.ts);
+
+    const groups: { label: string; dateKey: string; items: UnifiedRow[] }[] = [];
+    const map = new Map<string, UnifiedRow[]>();
+
+    for (const r of rows) {
+      const d = new Date(r.dateStr);
       const key = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
       if (!map.has(key)) map.set(key, []);
-      map.get(key)!.push(ev);
+      map.get(key)!.push(r);
     }
 
     const today = new Date();
@@ -165,14 +209,27 @@ function CalendarPage() {
     for (const [key, items] of map.entries()) {
       const firstItem = items[0];
       if (!firstItem) continue;
-      const d = new Date(firstItem.start_at);
+      const d = new Date(firstItem.dateStr);
       let label = d.toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric" });
       if (isSameDay(d, today)) label = `Today · ${label}`;
       else if (isSameDay(d, tomorrow)) label = `Tomorrow · ${label}`;
       groups.push({ label, dateKey: key, items });
     }
     return groups;
-  }, [filteredEvents]);
+  }, [filteredEvents, calendarTasks, itemTypeFilter]);
+
+  async function toggleCalendarTask(t: Task) {
+    const done = t.status !== "done";
+    try {
+      await updateTask(t.id, {
+        status: done ? "done" : "todo",
+        completed_at: done ? new Date().toISOString() : null,
+      });
+      qc.invalidateQueries({ queryKey: ["tasks"] });
+    } catch (err: any) {
+      toast.error(err.message || "Failed to update task");
+    }
+  }
 
   async function handleConnectOrSyncGoogle(forceRefresh = false, customSelectedIds?: string[]) {
     const user = auth.currentUser;
@@ -377,6 +434,27 @@ function CalendarPage() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <div className="flex rounded-md border bg-background p-0.5">
+            {(
+              [
+                { id: "all", label: "All" },
+                { id: "classes", label: "Classes" },
+                { id: "tasks", label: `Assignments (${calendarTasks.length})` },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setItemTypeFilter(opt.id)}
+                className={cn(
+                  "rounded px-2.5 py-1.5 text-xs font-semibold transition-colors",
+                  itemTypeFilter === opt.id ? "bg-cta text-cta-foreground" : "text-muted-foreground hover:text-foreground"
+                )}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
           <div className="flex rounded-md border bg-background p-0.5">
             <button
               type="button"
@@ -627,7 +705,14 @@ function CalendarPage() {
           <div className="grid gap-3 md:grid-cols-7">
             {weekDays.map((day) => {
               const isToday = isSameDay(day, today);
-              const dayEvents = filteredEvents.filter((ev) => isSameDay(new Date(ev.start_at), day));
+              const dayEvents =
+                itemTypeFilter !== "tasks"
+                  ? filteredEvents.filter((ev) => isSameDay(new Date(ev.start_at), day))
+                  : [];
+              const dayTasks =
+                itemTypeFilter !== "classes"
+                  ? calendarTasks.filter((t) => t.due_at && isSameDay(new Date(t.due_at), day))
+                  : [];
               return (
                 <div
                   key={day.toISOString()}
@@ -650,39 +735,85 @@ function CalendarPage() {
                     </span>
                   </div>
                   <div className="flex-1 space-y-2">
-                    {dayEvents.length === 0 ? (
-                      <p className="py-6 text-center text-[11px] text-muted-foreground/60">No classes</p>
+                    {dayEvents.length === 0 && dayTasks.length === 0 ? (
+                      <p className="py-6 text-center text-[11px] text-muted-foreground/60">No items</p>
                     ) : (
-                      dayEvents.map((ev) => {
-                        const subj = ev.subject_id ? bySubject[ev.subject_id] : null;
-                        return (
-                          <button
-                            type="button"
-                            key={ev.id}
-                            onClick={() => setSelectedEvent(ev)}
-                            className="w-full rounded-md border bg-surface/70 p-2 text-left transition-colors hover:border-primary hover:bg-surface"
-                          >
-                            <div className="flex items-center gap-1.5">
-                              <span
-                                className={cn(
-                                  "h-2 w-2 shrink-0 rounded-full",
-                                  subj ? SUBJECT_COLORS[subj.color] || "bg-primary" : "bg-primary"
-                                )}
-                              />
-                              <span className="truncate text-xs font-bold text-foreground">{ev.title}</span>
+                      <>
+                        {dayTasks.map((t) => {
+                          const subj = t.subject_id ? bySubject[t.subject_id] : null;
+                          const isDone = t.status === "done";
+                          return (
+                            <div
+                              key={`task-${t.id}`}
+                              className={cn(
+                                "rounded-md border p-2 text-left transition-colors",
+                                t.kind === "assignment"
+                                  ? "border-cta/30 bg-cta/5"
+                                  : "border-primary/25 bg-primary/5"
+                              )}
+                            >
+                              <div className="flex items-start gap-1.5">
+                                <Checkbox
+                                  checked={isDone}
+                                  onCheckedChange={() => toggleCalendarTask(t)}
+                                  className="mt-0.5 h-3.5 w-3.5"
+                                  aria-label="Mark assignment done"
+                                />
+                                <div className="min-w-0 flex-1">
+                                  <p className={cn("text-xs font-bold leading-snug text-foreground line-clamp-2", isDone && "line-through text-muted-foreground")}>
+                                    {t.title}
+                                  </p>
+                                  <div className="mt-1 flex flex-wrap items-center gap-1">
+                                    <span
+                                      className={cn(
+                                        "rounded px-1.5 py-0.5 text-[9px] font-bold uppercase",
+                                        t.kind === "assignment" ? "bg-cta text-cta-foreground" : "bg-primary text-primary-foreground"
+                                      )}
+                                    >
+                                      {KIND_LABEL[t.kind] || t.kind}
+                                    </span>
+                                    {subj && (
+                                      <span className="truncate text-[10px] font-semibold text-primary">
+                                        {subj.name}
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                              </div>
                             </div>
-                            <p className="mt-1 text-[11px] font-medium text-muted-foreground">
-                              {formatTimeRange(ev.start_at, ev.end_at)}
-                            </p>
-                            {subj && (
-                              <p className="mt-1 inline-flex max-w-full items-center gap-1 truncate rounded bg-background px-1.5 py-0.5 text-[10px] font-semibold text-primary">
-                                {subj.slack_channel_name ? <Hash className="h-2.5 w-2.5 shrink-0" /> : null}
-                                <span className="truncate">{subj.name}</span>
+                          );
+                        })}
+                        {dayEvents.map((ev) => {
+                          const subj = ev.subject_id ? bySubject[ev.subject_id] : null;
+                          return (
+                            <button
+                              type="button"
+                              key={ev.id}
+                              onClick={() => setSelectedEvent(ev)}
+                              className="w-full rounded-md border bg-surface/70 p-2 text-left transition-colors hover:border-primary hover:bg-surface"
+                            >
+                              <div className="flex items-center gap-1.5">
+                                <span
+                                  className={cn(
+                                    "h-2 w-2 shrink-0 rounded-full",
+                                    subj ? SUBJECT_COLORS[subj.color] || "bg-primary" : "bg-primary"
+                                  )}
+                                />
+                                <span className="truncate text-xs font-bold text-foreground">{ev.title}</span>
+                              </div>
+                              <p className="mt-1 text-[11px] font-medium text-muted-foreground">
+                                {formatTimeRange(ev.start_at, ev.end_at)}
                               </p>
-                            )}
-                          </button>
-                        );
-                      })
+                              {subj && (
+                                <p className="mt-1 inline-flex max-w-full items-center gap-1 truncate rounded bg-background px-1.5 py-0.5 text-[10px] font-semibold text-primary">
+                                  {subj.slack_channel_name ? <Hash className="h-2.5 w-2.5 shrink-0" /> : null}
+                                  <span className="truncate">{subj.name}</span>
+                                </p>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </>
                     )}
                   </div>
                 </div>
@@ -704,7 +835,51 @@ function CalendarPage() {
             <div key={group.dateKey} className="space-y-2">
               <h3 className="text-sm font-bold uppercase tracking-wider text-muted-foreground">{group.label}</h3>
               <div className="grid gap-3">
-                {group.items.map((ev) => {
+                {group.items.map((row) => {
+                  if (row.kind === "task") {
+                    const t = row.task;
+                    const subj = t.subject_id ? bySubject[t.subject_id] : null;
+                    const isDone = t.status === "done";
+                    return (
+                      <div
+                        key={`task-${t.id}`}
+                        className={cn(
+                          "flex items-center justify-between rounded-lg border p-4 shadow-sm",
+                          t.kind === "assignment" ? "border-cta/30 bg-cta/5" : "border-primary/25 bg-primary/5"
+                        )}
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <Checkbox checked={isDone} onCheckedChange={() => toggleCalendarTask(t)} aria-label="Mark done" />
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span
+                                className={cn(
+                                  "rounded px-2 py-0.5 text-[10px] font-bold uppercase",
+                                  t.kind === "assignment" ? "bg-cta text-cta-foreground" : "bg-primary text-primary-foreground"
+                                )}
+                              >
+                                {KIND_LABEL[t.kind] || t.kind}
+                              </span>
+                              <h4 className={cn("font-semibold text-foreground truncate", isDone && "line-through text-muted-foreground")}>
+                                {t.title}
+                              </h4>
+                              {subj && (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-background px-2.5 py-0.5 text-[11px] font-semibold text-primary">
+                                  {subj.slack_channel_name ? <Hash className="h-3 w-3" /> : null}
+                                  {subj.name}
+                                </span>
+                              )}
+                            </div>
+                            <p className="mt-1 text-xs text-muted-foreground">
+                              Due {t.due_at ? new Date(t.due_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : ""}
+                              {t.source ? ` · ${t.source}` : ""}
+                            </p>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  }
+                  const ev = row.event;
                   const subj = ev.subject_id ? bySubject[ev.subject_id] : null;
                   return (
                     <div

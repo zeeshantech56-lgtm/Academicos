@@ -132,13 +132,20 @@ export function cleanSubjectName(channelName: string): { name: string; code: str
 
 /**
  * Matches a calendar event or message text to the best academic Subject.
- * Uses exact phrase matching first, then weighted meaningful token overlap.
+ * Normalizes common abbreviations/typos (dt -> design thinking, gtm -> go to market, bussiness -> business).
  */
 export function matchSubjectForText(
   text: string,
   subjects: { id: string; name: string; slack_channel_name?: string | null }[]
 ): string | null {
-  const lower = text.toLowerCase().replace(/[^a-z0-9\s]/g, " ");
+  const normalized = text
+    .toLowerCase()
+    .replace(/\bbussiness\b/g, "business")
+    .replace(/\bdt\b/g, "design thinking")
+    .replace(/\bgtm\b/g, "go to market")
+    .replace(/\bmebs\b/g, "managerial economics business strategy");
+
+  const lower = normalized.replace(/[^a-z0-9\s]/g, " ");
   const textWords = new Set(lower.split(/\s+/).filter((w) => w.length >= 3 && !STOP_WORDS.has(w)));
 
   let bestId: string | null = null;
@@ -455,12 +462,19 @@ export async function syncRealSlack(token: string): Promise<SlackSyncReport> {
   for (const d of existingSubjSnap.docs) {
     const data = d.data();
     const sChanId = data["slack_channel_id"] as string | undefined;
-    // When using xoxp- (users.conversations), prune stale subjects from other batches the user isn't in
-    if (token.startsWith("xoxp-") && sChanId && !memberChannelIds.has(sChanId)) {
+    const sChanName = ((data["slack_channel_name"] as string) || "").toLowerCase();
+    const subjName = (data["name"] as string) || "";
+
+    // When using xoxp- (users.conversations), prune stale/non-subject/duplicate subjects
+    if (
+      token.startsWith("xoxp-") &&
+      ((sChanId && !memberChannelIds.has(sChanId)) ||
+        (sChanName && NON_SUBJECT_CHANNELS.has(sChanName)) ||
+        (!sChanId && subjectMap.has(subjName.toLowerCase())))
+    ) {
       await deleteDoc(doc(db, "subjects", d.id));
       continue;
     }
-    const subjName = (data["name"] as string) || "";
     const info = {
       id: d.id,
       name: subjName,
@@ -539,9 +553,30 @@ export async function syncRealSlack(token: string): Promise<SlackSyncReport> {
     slack_channel_name: info.slack_channel_name || null,
   }));
 
+  // Determine which Subjects are actually present on the user's Google Calendar
+  const calEventsSnap = await getDocs(query(collection(db, "calendar_events"), where("user_id", "==", user.uid)));
+  const calendarSubjectIds = new Set<string>();
+  for (const evDoc of calEventsSnap.docs) {
+    const ev = evDoc.data();
+    const matched = matchSubjectForText(`${ev["title"] || ""} ${ev["description"] || ""}`, subjectsForMatch);
+    if (matched) {
+      calendarSubjectIds.add(matched);
+      if (matched !== ev["subject_id"]) {
+        await updateDoc(doc(db, "calendar_events", evDoc.id), { subject_id: matched });
+      }
+    } else if (ev["subject_id"]) {
+      calendarSubjectIds.add(ev["subject_id"] as string);
+    }
+  }
+
   const cutoffMs = Date.now() - 21 * 24 * 60 * 60 * 1000;
 
   for (const { ch, subjectId } of channelsToScan) {
+    // Only extract tasks from Slack channels belonging to Subjects on the Calendar (plus announcement channels matched to Calendar subjects)
+    if (calendarSubjectIds.size > 0 && subjectId && !calendarSubjectIds.has(subjectId)) {
+      continue;
+    }
+
     try {
       if (token.startsWith("xoxb-") && !ch.is_member && !ch.is_private) {
         await callSlackApi("conversations.join", token, { channel: ch.id }).catch(() => {});
@@ -569,10 +604,37 @@ export async function syncRealSlack(token: string): Promise<SlackSyncReport> {
           const msgMs = msg.ts ? parseFloat(msg.ts) * 1000 : Date.now();
           const lower = content.toLowerCase();
 
-          // Skip automated results-out and feedback-form notifications (not actionable readings/assignments)
-          if (lower.includes("results are out") || lower.includes("feedback is now open")) {
+          // Skip chatter, results, feedback forms, and random class photos
+          if (
+            lower.includes("results are out") ||
+            lower.includes("feedback is now open") ||
+            lower.includes("thank you for a great") ||
+            lower.includes("send the group pictures") ||
+            lower.includes("mindblown") ||
+            lower.includes("amazing poem") ||
+            lower.includes("ignore the above") ||
+            lower.startsWith("just going through")
+          ) {
             continue;
           }
+
+          const hasAcademicFile =
+            Array.isArray(msg.files) &&
+            msg.files.some((f: any) => {
+              const fname = ((f.title || f.name || "") as string).toLowerCase();
+              return (
+                fname.endsWith(".pdf") ||
+                fname.endsWith(".ppt") ||
+                fname.endsWith(".pptx") ||
+                fname.endsWith(".doc") ||
+                fname.endsWith(".docx") ||
+                fname.endsWith(".xls") ||
+                fname.endsWith(".xlsx") ||
+                fname.endsWith(".csv") ||
+                fname.includes("grps") ||
+                fname.includes("sheet")
+              );
+            });
 
           const isAcademic =
             lower.includes("pre-read") ||
@@ -584,24 +646,21 @@ export async function syncRealSlack(token: string): Promise<SlackSyncReport> {
             lower.includes("recap sheet") ||
             lower.includes("new assessment posted") ||
             lower.includes("reminder — assessment open") ||
-            lower.includes("read") ||
             lower.includes("assignment") ||
             lower.includes("submission") ||
             lower.includes("submit") ||
             lower.includes("upload your portfolio") ||
             lower.includes("update this sheet") ||
+            lower.includes("update your team") ||
             lower.includes("fill in their group") ||
-            lower.includes("due") ||
+            lower.includes("retake quiz") ||
+            lower.includes("deadline") ||
             lower.includes("homework") ||
-            lower.includes("exam") ||
-            lower.includes("case") ||
             lower.includes("problem set") ||
-            lower.includes("project") ||
+            lower.includes("case study") ||
             lower.includes("presentation") ||
-            lower.includes("quiz") ||
-            lower.includes("deck") ||
             lower.includes("syllabus") ||
-            Array.isArray(msg.files);
+            hasAcademicFile;
 
           if (!isAcademic) continue;
 
@@ -611,6 +670,8 @@ export async function syncRealSlack(token: string): Promise<SlackSyncReport> {
           if (msgMs < cutoffMs && dueMs < Date.now() - 7 * 24 * 60 * 60 * 1000) continue;
 
           const resolvedSubjectId = subjectId || matchSubjectForText(content, subjectsForMatch);
+          if (!resolvedSubjectId) continue;
+          if (calendarSubjectIds.size > 0 && !calendarSubjectIds.has(resolvedSubjectId)) continue;
 
           if (!existingTasks.has(parsed.title)) {
             await addDoc(collection(db, "tasks"), {

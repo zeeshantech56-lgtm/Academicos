@@ -69,7 +69,15 @@ function Dashboard() {
   startToday.setHours(0, 0, 0, 0);
   const week = new Date(now.getTime() + 7 * 864e5);
 
-  const open = tasks.filter((t) => t.status !== "done");
+  const calendarSubjectIds = new Set(
+    calendarEvents.map((ev) => ev.subject_id).filter((id): id is string => Boolean(id))
+  );
+  const relevantTasks =
+    calendarSubjectIds.size > 0
+      ? tasks.filter((t) => Boolean(t.subject_id && calendarSubjectIds.has(t.subject_id)))
+      : tasks;
+
+  const open = relevantTasks.filter((t) => t.status !== "done");
   const overdue = open.filter((t) => t.due_at && new Date(t.due_at) < now);
   const today = open
     .filter((t) => !t.due_at || new Date(t.due_at) <= endToday)

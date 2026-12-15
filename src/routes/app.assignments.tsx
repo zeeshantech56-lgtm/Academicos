@@ -1,25 +1,105 @@
-import { createFileRoute } from "@tanstack/react-router";
+import { createFileRoute, Link } from "@tanstack/react-router";
+import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Plus } from "lucide-react";
+import { Calendar, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { TaskDialog } from "@/components/app/TaskDialog";
 import { TaskList } from "@/components/app/TaskList";
-import { tasksQuery } from "@/lib/data";
+import { calendarEventsQuery, subjectsQuery, SUBJECT_COLORS, tasksQuery } from "@/lib/data";
+import { cn } from "@/lib/utils";
 
 export const Route = createFileRoute("/app/assignments")({ component: Page });
 
 function Page() {
   const { data = [] } = useQuery(tasksQuery);
-  const items = data.filter((t) => t.kind === "assignment");
+  const { data: subjects = [] } = useQuery(subjectsQuery);
+  const { data: events = [] } = useQuery(calendarEventsQuery);
+  const [subjectFilter, setSubjectFilter] = useState<string>("all");
+
+  const calendarSubjectIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const ev of events) {
+      if (ev.subject_id) ids.add(ev.subject_id);
+    }
+    return ids;
+  }, [events]);
+
+  const calendarSubjects = useMemo(() => {
+    if (calendarSubjectIds.size === 0) return subjects;
+    return subjects.filter((s) => calendarSubjectIds.has(s.id));
+  }, [subjects, calendarSubjectIds]);
+
+  const items = useMemo(() => {
+    const assignments = data.filter((t) => t.kind === "assignment");
+    const byCalendar =
+      calendarSubjectIds.size > 0
+        ? assignments.filter((t) => Boolean(t.subject_id && calendarSubjectIds.has(t.subject_id)))
+        : assignments;
+    if (subjectFilter === "all") return byCalendar;
+    return byCalendar.filter((t) => t.subject_id === subjectFilter);
+  }, [data, calendarSubjectIds, subjectFilter]);
+
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
-        <h1 className="text-3xl font-extrabold">Assignments</h1>
-        <TaskDialog kinds={[{ value: "assignment", label: "Assignment" }]} trigger={<Button variant="cta"><Plus />New assignment</Button>} />
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-3xl font-extrabold">Assignments</h1>
+          <p className="mt-1 text-sm text-muted-foreground">
+            {calendarSubjectIds.size > 0
+              ? `Filtered strictly to your ${calendarSubjects.length} Google Calendar subjects.`
+              : "All coursework assignments."}
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <Button variant="outline" size="sm" asChild>
+            <Link to="/app/calendar">
+              <Calendar className="h-4 w-4 mr-1.5" /> View on Calendar
+            </Link>
+          </Button>
+          <TaskDialog kinds={[{ value: "assignment", label: "Assignment" }]} trigger={<Button variant="cta"><Plus />New assignment</Button>} />
+        </div>
       </div>
-      <h2 className="font-bold">Open</h2>
-      <TaskList tasks={items.filter((t) => t.status !== "done")} empty="No open assignments." />
-      <h2 className="font-bold">Completed</h2>
+
+      {calendarSubjects.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setSubjectFilter("all")}
+            className={cn(
+              "rounded-full border px-3 py-1 text-xs font-semibold transition-colors",
+              subjectFilter === "all"
+                ? "border-primary bg-primary text-primary-foreground"
+                : "bg-background text-muted-foreground hover:text-foreground"
+            )}
+          >
+            All Calendar Subjects
+          </button>
+          {calendarSubjects.map((s) => {
+            const count = data.filter((t) => t.kind === "assignment" && t.subject_id === s.id).length;
+            return (
+              <button
+                type="button"
+                key={s.id}
+                onClick={() => setSubjectFilter(s.id)}
+                className={cn(
+                  "flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors",
+                  subjectFilter === s.id
+                    ? "border-primary bg-primary text-primary-foreground"
+                    : "bg-background text-foreground hover:bg-surface"
+                )}
+              >
+                <span className={cn("h-2 w-2 rounded-full", SUBJECT_COLORS[s.color] || "bg-primary")} />
+                {s.name}
+                <span className="opacity-70">({count})</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      <h2 className="font-bold">Open ({items.filter((t) => t.status !== "done").length})</h2>
+      <TaskList tasks={items.filter((t) => t.status !== "done")} empty="No open assignments for your calendar subjects." />
+      <h2 className="font-bold">Completed ({items.filter((t) => t.status === "done").length})</h2>
       <TaskList tasks={items.filter((t) => t.status === "done")} empty="Completed assignments will show here." />
     </div>
   );
